@@ -156,6 +156,86 @@ class PlotSourceSwitchTest(unittest.TestCase):
     def test_window_title_tracks_monitor_release(self):
         self.assertEqual(self.window.windowTitle(), "Monitor v3.5.1")
 
+    def _wait_analysis(self):
+        import time
+        deadline=time.monotonic()+10
+        while self.window.analysis_window._busy and time.monotonic()<deadline:
+            self.app.processEvents();time.sleep(.01)
+        self.assertFalse(self.window.analysis_window._busy)
+        self.app.processEvents()
+
+    def test_analysis_opens_on_current_replay_without_reopening_file(self):
+        # A source loaded in memory remains the source even if no file exists.
+        self.window._load_imported_series('/missing/current.csv',_series('Task.output.a',[1.,2.,3.]))
+        self.window.open_analysis();analysis=self.window.analysis_window
+        self.assertTrue(analysis.dataset_box.isHidden())
+        self.assertTrue(analysis.load_button.isHidden())
+        self.assertIn('current.csv',analysis.main_source_title.text())
+        self.assertEqual(analysis.recording.channels['Task.output.a'].values.tolist(),[1.,2.,3.])
+        analysis.run_quality();self._wait_analysis()
+        self.assertEqual(analysis.quality_results['Task.output.a']['summary']['samples'],3)
+
+    def test_analysis_follows_replay_switch_and_main_clear(self):
+        self.window._load_imported_series('/missing/first.csv',_series('A',[1.,2.]))
+        self.window.open_analysis();analysis=self.window.analysis_window
+        analysis.run_quality();self._wait_analysis()
+        self.window._load_imported_series('/missing/second.csv',_series('B',[4.,5.,6.]))
+        self.app.processEvents();analysis._poll_source()
+        self.assertIsNone(analysis.quality_results)
+        self.assertEqual(set(analysis.recording.channels),{'B'})
+        self.assertIn('second.csv',analysis.main_source_title.text())
+        self.window.clear_data();analysis._poll_source()
+        self.assertIsNone(analysis.recording)
+        self.assertFalse(analysis.quality_button.isEnabled())
+
+    def test_analysis_live_refresh_and_each_run_take_current_buffer(self):
+        self.window._set_active_data_source(__import__('ui.curve_state',fromlist=['ActiveDataSource']).ActiveDataSource.live('127.0.0.1',28080))
+        self.window.data_model.add_series(var='A',src='live:A',timestamps=[1000.,1010.],values=[1.,2.])
+        self.window.open_analysis();analysis=self.window.analysis_window
+        analysis.run_quality();self._wait_analysis()
+        self.assertEqual(analysis.quality_results['A']['summary']['samples'],2)
+        self.window.data_model.add_series(var='A',src='live:A',timestamps=[1000.,1010.,1020.],values=[1.,2.,3.])
+        analysis._poll_source()
+        self.assertIn('新数据',analysis.source_label.text())
+        analysis.run_quality();self._wait_analysis()
+        self.assertEqual(analysis.quality_results['A']['summary']['samples'],3)
+        self.assertIn('实时数据',analysis.main_source_title.text())
+
+    def test_analysis_invalid_import_rows_retained_without_affecting_plot(self):
+        from monitor_csv import plottable_series
+        original=_series('A',[1.,float('nan'),3.])
+        plotted=plottable_series(original)
+        self.window._load_imported_series('/missing/invalid.csv',plotted,analysis_series=original)
+        self.assertEqual(len(self.window.data_model.get_raw_series('A')[2]),2)
+        self.window.open_analysis();analysis=self.window.analysis_window
+        self.assertEqual(len(analysis.recording.channels['A'].values),3)
+        analysis.run_quality();self._wait_analysis()
+        self.assertEqual(analysis.quality_results['A']['summary']['invalid_value'],1)
+
+    def test_analysis_original_import_is_retained_after_file_changes(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            path=os.path.join(directory,'recording.csv')
+            with open(path,'w') as f:
+                f.write('#NFMonitorCSV,3\n#meta,time_unit,us\nA_time_us,A_value\n0,1\n10000,nan\n20000,3\n')
+            with patch('ui.main_window.QFileDialog.getOpenFileName',return_value=(path,'')),patch('ui.main_window.QMessageBox.information'):
+                self.window.import_csv()
+            with open(path,'w') as f:f.write('different file contents')
+            self.window.open_analysis();analysis=self.window.analysis_window
+            self.assertEqual(analysis.recording.channels['A'].values[0],1.)
+            self.assertTrue(math.isnan(analysis.recording.channels['A'].values[1]))
+
+    def test_analysis_replay_to_live_does_not_restore_old_cached_capture(self):
+        from ui.curve_state import ActiveDataSource
+        self.window._load_imported_series('/missing/old.csv',_series('Old',[1.,2.]))
+        self.window.open_analysis();analysis=self.window.analysis_window
+        self.window.data_model.clear()
+        self.window._set_active_data_source(ActiveDataSource.live('127.0.0.1',28080))
+        self.window.data_model.add_series(var='New',src='live:New',timestamps=[5000.,5010.],values=[9.,10.])
+        analysis._poll_source()
+        self.assertEqual(set(analysis.recording.channels),{'New'})
+        self.assertIsNone(self.window._analysis_imported_series)
+
     def test_window_minimum_width_fits_wide_desktop_viewport(self):
         self.assertLessEqual(self.window.minimumSizeHint().width(), 1600)
 

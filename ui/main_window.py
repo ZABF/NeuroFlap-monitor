@@ -23,7 +23,7 @@ from ui.clock_offset_plot import ClockOffsetPlot
 from data_model import DataModel
 from data_receiver import DataReceiver
 from data_transporter_thread import DataTransporterThread
-from monitor_csv import read_monitor_csv, write_monitor_csv
+from monitor_csv import read_monitor_csv, write_monitor_csv, plottable_series
 from network_clock import ClockEstimatorStrategy
 from timeline_controller import TimelineController, TimelineState
 from ui.timeline_bar import TimelineBar
@@ -179,6 +179,8 @@ class PlotWindow(QWidget):
         self._curve_expression_revision = 0
         self.active_data_source = ActiveDataSource.none()
         self.active_capture_metadata = {}
+        self._analysis_imported_series = None
+        self._analysis_imported_epoch = None
         self.replay_unmapped_sample_count = 0
         self.available_raw_variables = set()
         self.derived_health = {}
@@ -559,6 +561,10 @@ class PlotWindow(QWidget):
         control_layout.addStretch()
         control_layout.addWidget(self.open_flight_visualization_btn)
         control_layout.addWidget(self.open_capture_btn)
+        self.analysis_window = None
+        self.open_analysis_btn = QPushButton("Analysis…")
+        self.open_analysis_btn.clicked.connect(self.open_analysis)
+        control_layout.addWidget(self.open_analysis_btn)
 
         selected_plot_layout = QHBoxLayout()
         selected_plot_layout.setContentsMargins(0, 0, 0, 0)
@@ -747,6 +753,69 @@ class PlotWindow(QWidget):
         self.timeline.changed.connect(self._timeline_changed)
         self._timeline_changed()
         self.update_nfv3_status()
+
+    def open_analysis(self):
+        from ui.analysis_window import AnalysisWindow
+        if self.analysis_window is None:
+            self.analysis_window = AnalysisWindow(self)
+            self.analysis_window.follow_main_source(self._analysis_recording, self._analysis_source_state)
+        self.analysis_window.show()
+        self.analysis_window.raise_()
+        self.analysis_window.activateWindow()
+        self.analysis_window.refresh_source()
+
+    def _analysis_source_state(self):
+        source = self.active_data_source
+        has_data=any(len(bucket.value) for bucket in self.data_model.vars.values())
+        if source.kind=='replay' and self._analysis_imported_epoch==self.data_model.epoch and self._analysis_imported_series:
+            has_data=has_data or any(len(d['values']) for d in self._analysis_imported_series.values())
+        kind=source.kind
+        label=('录制：'+os.path.basename(source.detail) if kind=='replay' else
+               '实时数据：'+source.detail if kind=='live' else '主界面当前数据')
+        return dict(key=(kind,source.detail,self.data_model.epoch),
+                    revision=(self.data_model.revision,self._curve_expression_revision),
+                    label=label,detail=source.detail,kind=kind,has_data=has_data)
+
+    def _analysis_recording(self):
+        """Copy the actual current buffer; never reopen another capture file."""
+        from offline_analysis.core import recording_from_series
+        source = self.active_data_source
+        series = {}
+        for name in list(self.data_model.vars):
+            raw, sessions, values, clock_source = self.data_model.get_raw_series(name)
+            if not values:
+                continue
+            aligned, _values, _sessions, _count = self.data_model.get_series_chunk(name)
+            descriptor = dict(self.dynamic_signal_descriptors.get(name, {}))
+            series[name] = dict(descriptor, timestamps=aligned, raw_timestamps=raw,
+                                sessions=sessions, values=values,
+                                clock_domain=clock_source,
+                                unmapped_sessions=tuple(sorted({sid for sid,t in zip(sessions,aligned)
+                                                               if not math.isfinite(t)})))
+        # Main CSV import keeps malformed rows for Analysis alongside the same
+        # filtered plot data. It is bound to the buffer epoch, so clearing or
+        # switching live cannot resurrect the old file, even if it still exists.
+        if source.kind=='replay' and self._analysis_imported_epoch==self.data_model.epoch and self._analysis_imported_series:
+            for name,original in self._analysis_imported_series.items():
+                item=dict(original)
+                raw=original.get('raw_timestamps',())
+                if len(raw):
+                    storage=self.data_model._series_storage(name)
+                    if storage is not None:
+                        bucket=storage[1]
+                        item['timestamps']=[self.data_model._map_timestamp(bucket,int(sid),t)
+                            if math.isfinite(t) and int(sid) not in bucket.unmapped_sessions else math.nan
+                            for sid,t in zip(original['sessions'],raw)]
+                        item['unmapped_sessions']=tuple(sorted(bucket.unmapped_sessions))
+                series[name]=item
+        if not series:
+            return None
+        metadata = dict(self.active_capture_metadata, snapshot_revision=self.data_model.revision,
+                        source_kind=source.kind,source_detail=source.detail,
+                        snapshot_note="Snapshot of main-window original source channels; display transforms are not applied")
+        if source.kind=='live':
+            metadata['time_origin_unix_us']=int(round(self.reception_start_time*1000))
+        return recording_from_series(self._analysis_source_state()['label'],series,metadata)
 
     def toggle_mocap(self):
         # HACK: multi rigid
@@ -1466,8 +1535,8 @@ class PlotWindow(QWidget):
             return
 
         try:
-            document = read_monitor_csv(path)
-            series = document.series
+            document = read_monitor_csv(path, preserve_invalid=True)
+            series = plottable_series(document.series)
         except Exception as exc:
             QMessageBox.critical(self, "Import failed", str(exc))
             return
@@ -1482,6 +1551,7 @@ class PlotWindow(QWidget):
             document.metadata,
             document.clock_models,
             document.clock_observations,
+            analysis_series=document.series,
         )
         details = f"CSV imported:\n{path}\nvariables: {len(series)}"
         if self.replay_unmapped_sample_count:
@@ -1492,9 +1562,14 @@ class PlotWindow(QWidget):
         QMessageBox.information(self, "Import successful", details)
 
     def _set_active_data_source(self, source):
+        changed=source!=self.active_data_source
         self.active_data_source = source
         self.active_source_label.setText(source.label)
         self.active_source_label.setToolTip(source.detail)
+        if changed and getattr(self,'analysis_window',None) is not None:
+            self.analysis_window.source_changed()
+        if source.kind!='replay':
+            self._analysis_imported_series=None;self._analysis_imported_epoch=None
 
     def _set_available_raw_variables(self, names):
         self.available_raw_variables = {str(name) for name in names if str(name)}
@@ -1552,6 +1627,7 @@ class PlotWindow(QWidget):
         metadata=None,
         clock_models=(),
         clock_observations=(),
+        analysis_series=None,
     ):
         if self.plot_state == PlotState.RUNNING:
             self.toggle_reception()
@@ -1677,6 +1753,11 @@ class PlotWindow(QWidget):
         self._set_auto_checkboxes_silent(False, True)
         self.plot_widget.enableAutoRange(axis=1, enable=False)
         self.refresh_all_curves(visible_only=True)
+        import copy
+        self._analysis_imported_series=copy.deepcopy(analysis_series if analysis_series is not None else series)
+        self._analysis_imported_epoch=self.data_model.epoch
+        if self.analysis_window is not None:
+            QTimer.singleShot(0,self.analysis_window._poll_source)
 
     def update_capture_plot(self):
         if self.waveform_capture_window:
@@ -4225,6 +4306,9 @@ class PlotWindow(QWidget):
             self._relayout_dataflow_export_section_items(section)
 
     def closeEvent(self, event):
+        if self.analysis_window:
+            self.analysis_window.shutdown()
+            self.analysis_window.hide()
         if self.flight_visualization_window:
             self.flight_visualization_window.close()
         try:

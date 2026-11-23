@@ -69,6 +69,19 @@ are recalculated when dependencies change. Use `d(unwrap([yaw]))` for angular
 velocity without spikes at the wrap boundary. Original samples and CSV exports
 retain the source angle.
 
+## Offline Analysis
+
+Click **Analysis…** to inspect capture quality, browse trigger-relative task
+execution intervals, and compare sensor/reference residual distributions, ACF,
+PSD and configurable Gaussian/Student-t/AR(1) noise baselines. Analysis follows
+the main window's selected recording or live buffer automatically. Each run
+takes the latest buffer snapshot; switching/clearing the source invalidates
+old results. There is no separate data selector in the embedded Analysis UI.
+Use `python tools/open_analysis.py` for the standalone offline utility, which
+also accepts NFMonitorCSV files and paired sensor/Joint NPZ handoffs.
+See [Offline Analysis](docs/Offline_Analysis.md) for time semantics, pairing,
+model comparison and reproducible exports.
+
 ## Protocol
 
 Dataflow export protocol reference:
