@@ -1,8 +1,8 @@
 # Offline Analysis
 
-Open **Analysis…** in Monitor's plot control row. The independent window has three pages: 数据质量 (quality), 数据源时间顺序 (task timeline), and 传感器残差 / 噪声 (sensor residuals/noise). This version adds analysis tools; estimator and neural-network functions remain a separate task.
+Open **Analysis…** in Monitor's plot control row. The independent window has four pages: 数据质量 (quality), 任务时序 (task timeline), 传感器噪声 (sensor residuals/noise), and 离线 VQF. This version adds analysis tools; ESKF/RTS, Joint and neural-network functions remain separate tasks.
 
-The compact UI names these pages **数据质量**, **任务时序**, and **传感器噪声**. In Monitor, select/import a recording or receive live data in the main window, then open Analysis and use the page's one primary action. The embedded Analysis UI follows that source; it has no independent file picker, data-pair picker or recording selector. **刷新数据** takes a new main-buffer snapshot. Paths and detailed provenance are available by hovering the source description. **导出结果…** becomes available after calculation.
+The compact UI names these pages **数据质量**, **任务时序**, **传感器噪声**, and **离线 VQF**. In Monitor, select/import a recording or receive live data in the main window, then open Analysis and use the page's one primary action. The embedded Analysis UI follows that source; it has no independent file picker, data-pair picker or recording selector. **刷新数据** takes a new main-buffer snapshot. Paths and detailed provenance are available by hovering the source description. **导出结果…** becomes available after calculation.
 
 Settings are initially collapsed. Quality uses a searchable three-column channel list with problems expanded on demand. The task timeline hides binding rows in **任务与时间设置** and keeps cycle navigation beside the main plot. Noise uses a left input sidebar and a large result area; time/unit/bias settings, optional model comparison, and detailed statistics are independently expandable. Only parameters relevant to the selected Gaussian/Student-t/AR(1) model appear. Four headline metrics show the current recording; model and external-recording details remain available in the full statistics section. These layout changes do not change analysis algorithms or export data.
 
@@ -31,6 +31,12 @@ The snapshot contains original source channels and current clock mapping, not ma
 `python tools/open_analysis.py` retains an independent **打开数据…** menu because it has no main window. It can load NFMonitorCSV or a `sensor_joint_native_v1` paired handoff (`sensor_samples.npz`, then `joint_reference.npz`), with pair ID, file hash and row identity checks. Paired channels auto-bind `.measured`, `.joint` and `.bias`; invalid/quarantined/calibration-active/uncovered points are masked. This extra loader does not appear inside Monitor's Analysis.
 
 Raw captures and earlier exported analysis runs are never rewritten.
+
+## Offline VQF
+
+The **离线 VQF** page selects three gyro axes and three accelerometer axes from the current main-window snapshot. It prefers `SensorTask.output.gyro_*` and `SensorTask.output.acc_*` when several derived copies exist. Units are converted from `dps`/`deg/s` to rad/s and from `g` to m/s²; the applied multipliers are shown after a run. Optionally enable magnetometer XYZ for 9D mode. It aligns existing channel timestamps, splits sessions and gaps, and runs `vqf.offlineVQF` independently on each contiguous block. It does not interpolate, extrapolate or bridge missing data. The output includes scalar-first `[w,x,y,z]` quaternions, XYZ roll/pitch/yaw display, gyro-bias estimates, rest flags and (9D) magnetic disturbance outputs. The package dependency is pinned to `vqf==2.1.2`.
+
+This is the published VQF offline/acausal algorithm: future samples are used to calculate the current estimate. It is appropriate for an offline orientation reference or comparison with Joint/ESKF; it is not a real-time estimator and must not be silently used as a live control signal. Six-axis mode has no absolute yaw reference; 9D mode remains subject to magnetic disturbance rejection. Blocks and their parameters are recorded in the Analysis run configuration.
 
 ### Time and session semantics
 

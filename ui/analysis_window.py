@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
 from offline_analysis.core import (
     Recording, Channel, load_recording, inspect_recording, task_intervals,
     align_residual, noise_features, load_paired_npz, paired_recording, export_analysis,
-    quality, residual_covariance,
+    quality, residual_covariance, offline_vqf,
 )
 from ui.theme import PLOT_BG_HEX
 
@@ -153,6 +153,7 @@ class AnalysisWindow(QWidget):
         self.source_label.setWordWrap(True);layout.addWidget(self.source_label)
         self.tabs=QTabWidget();layout.addWidget(self.tabs,1)
         self._build_quality();self._build_timing();self._build_noise()
+        self._build_vqf()
         self._refresh_actions()
         self.status=QLabel('就绪');self.status.setWordWrap(True)
         self.progress=QProgressBar();self.progress.setRange(0,0);self.progress.hide()
@@ -267,12 +268,12 @@ class AnalysisWindow(QWidget):
     def _set_busy(self,busy):
         self._busy=busy;self.progress.setVisible(busy)
         self.cancel_button.setVisible(busy)
-        for w in [self.snapshot_button,self.open_button,self.pair_button,self.load_button,self.dataset_box,self.refresh_source_button,self.export_button,self.tabs]:w.setEnabled(not busy)
+        for w in [self.snapshot_button,self.open_button,self.pair_button,self.load_button,self.dataset_box,self.refresh_source_button,self.export_button,self.tabs,self.vqf_run]:w.setEnabled(not busy)
         if not busy:self._refresh_actions()
 
     def _refresh_actions(self):
         has_data=self.recording is not None
-        for button in [self.quality_button,self.timing_button,self.noise_button]:button.setEnabled(has_data)
+        for button in [self.quality_button,self.timing_button,self.noise_button,self.vqf_run]:button.setEnabled(has_data)
         self.export_button.setEnabled(has_data and any([self.quality_results,self.timing_result,self.noise_result]) and not self._busy)
 
     def _run(self,function,success,label):
@@ -369,6 +370,7 @@ class AnalysisWindow(QWidget):
         self.source_label.setText(f'{len(recording.channels)} 个通道 · '+('传感器与 Joint 参考已配对' if recording.metadata.get('pair_id') else '原始录制数据'))
         self.source_label.setToolTip((recording.source or 'Monitor静态快照')+'\n'+json.dumps(recording.metadata,ensure_ascii=False,indent=2,default=str))
         names=sorted(recording.channels)
+        if hasattr(self,'vqf_gyro'):self._populate_vqf_boxes(names)
         self.trigger_box.clear();self.trigger_box.addItems(names)
         self.measured_box.clear();self.measured_box.addItems(names)
         for box in [self.reference_box,self.bias_box]:box.clear();box.addItem('（不使用）');box.addItems(names)
@@ -376,6 +378,8 @@ class AnalysisWindow(QWidget):
         self.quality_table.setRowCount(0);self.issue_table.setRowCount(0)
         self.quality_plot.clear();self.interval_plot.clear();self.timing_plot.clear()
         for plot in self.noise_plots:plot.clear()
+        if hasattr(self,'vqf_plot'):
+            self.vqf_plot.clear();self.vqf_bias_plot.clear();self.vqf_summary.setText('选择IMU三轴通道并运行离线VQF。')
         self.quality_plot.setTitle('检查数据后，在左侧选择一个通道')
         self.timing_plot.setTitle('选择触发参考，点击“显示时间线”')
         self.stats_table.setRowCount(0);self.timing_bindings.setRowCount(0)
@@ -385,6 +389,7 @@ class AnalysisWindow(QWidget):
         self.timing_config.button.setText('任务与时间设置')
         for value in self.metric_values.values():value.setText('—')
         self.noise_context.setText('选择测量值和参考值，然后点击“分析误差”。')
+        self.vqf_result=None
         self.covariance_label.setText('同组各轴将在相同时刻配对。')
         for name in names:
             c=recording.channels[name]
@@ -723,6 +728,55 @@ class AnalysisWindow(QWidget):
         self.model_section.button.setText('对比噪声模型（可选）' if not index else '对比模型：'+self.model_box.currentText())
         for key,field in self.model_fields.items():
             field.setVisible(index>0 and (key in ['mean','sigma'] or (key=='rho' and index==3) or (key=='df' and index==2)))
+
+    def _build_vqf(self):
+        page=QWidget();layout=QVBoxLayout(page)
+        layout.addWidget(_hint('离线双向 VQF 会使用未来样本。它适合做姿态参考和对照，不能当作实时机载估计。'))
+        self.vqf_settings=_Fold('IMU通道与参数')
+        form=QFormLayout();self.vqf_gyro=[_combo() for _ in range(3)];self.vqf_acc=[_combo() for _ in range(3)];self.vqf_mag=[_combo() for _ in range(3)]
+        for axis,box in zip('xyz',self.vqf_gyro):form.addRow('陀螺 '+axis,box)
+        for axis,box in zip('xyz',self.vqf_acc):form.addRow('加速度计 '+axis,box)
+        self.vqf_use_mag=QCheckBox('使用磁力计（9D）');form.addRow('',self.vqf_use_mag)
+        for axis,box in zip('xyz',self.vqf_mag):form.addRow('磁力计 '+axis,box);box.setEnabled(False)
+        self.vqf_use_mag.toggled.connect(lambda checked:[box.setEnabled(checked) for box in self.vqf_mag])
+        self.vqf_gap=_spin(.002,.000001,10);self.vqf_min_samples=QSpinBox();self.vqf_min_samples.setRange(8,100000);self.vqf_min_samples.setValue(32)
+        form.addRow('通道最大匹配间隔（秒）',self.vqf_gap);form.addRow('最短连续块（点）',self.vqf_min_samples)
+        self.vqf_settings.content.addLayout(form);layout.addWidget(self.vqf_settings)
+        row=QHBoxLayout();self.vqf_run=QPushButton('运行双向 VQF');_primary(self.vqf_run);self.vqf_run.clicked.connect(self.run_vqf);row.addWidget(self.vqf_run);row.addStretch();layout.addLayout(row)
+        self.vqf_summary=_hint('选择IMU三轴通道并运行离线VQF。');layout.addWidget(self.vqf_summary)
+        plots=QTabWidget();self.vqf_plot=_plot('录制时间','s');self.vqf_bias_plot=_plot('录制时间','s')
+        self.vqf_plot.addLegend();self.vqf_bias_plot.addLegend();plots.addTab(self.vqf_plot,'姿态 XYZ');plots.addTab(self.vqf_bias_plot,'陀螺零偏');layout.addWidget(plots,1)
+        self.tabs.addTab(page,'离线 VQF')
+
+    def _populate_vqf_boxes(self,names):
+        groups=[self.vqf_gyro,self.vqf_acc,self.vqf_mag]
+        for group in groups:
+            for box in group:box.blockSignals(True);box.clear();box.addItems(names);box.blockSignals(False)
+        def choose(group,needles):
+            for box,axis in zip(group,'xyz'):
+                choices=[n for n in names if any(q in n.lower() for q in needles) and n.lower().endswith('_'+axis)]
+                choices.sort(key=lambda n:(0 if 'sensortask.output' in n.lower() else 1,0 if '.output.' in n.lower() else 1,n))
+                if choices:box.setCurrentText(choices[0])
+        choose(self.vqf_gyro,['gyro']);choose(self.vqf_acc,['acc']);choose(self.vqf_mag,['mag'])
+
+    def run_vqf(self):
+        if not self._prepare_source():return
+        if self.recording is None:return
+        gyro=[box.currentText() for box in self.vqf_gyro];acc=[box.currentText() for box in self.vqf_acc]
+        if not all(name in self.recording.channels for name in gyro+acc):
+            self._failed('请选择完整的陀螺仪和加速度计三轴通道。');return
+        mag=[box.currentText() for box in self.vqf_mag] if self.vqf_use_mag.isChecked() else None
+        if mag and not all(name in self.recording.channels for name in mag):self._failed('请选择完整的磁力计三轴通道。');return
+        config=dict(gyro=gyro,acc=acc,mag=mag,max_match_gap_s=self.vqf_gap.value(),min_block_samples=self.vqf_min_samples.value())
+        self.run_config['vqf']=config
+        self._run(lambda:offline_vqf(self.recording,gyro,acc,mag,max_match_gap_s=config['max_match_gap_s'],min_block_samples=config['min_block_samples']),self._vqf_ready,'运行离线双向 VQF（使用未来样本）…')
+
+    def _vqf_ready(self,result):
+        self.vqf_result=result;self.vqf_plot.clear();self.vqf_bias_plot.clear()
+        t=result['time_s'];e=np.rad2deg(result['euler_xyz']);b=result['bias']
+        for i,axis in enumerate('rpy'):self.vqf_plot.plot(t,e[:,i],pen=pg.intColor(i,3),name=axis+' (deg)')
+        for i,axis in enumerate('xyz'):self.vqf_bias_plot.plot(t,b[:,i],pen=pg.intColor(i,3),name=axis+' (rad/s)')
+        self.vqf_summary.setText(f"完成：{result['sample_count']:,} 点，{len(result['blocks'])} 个连续块，采样间隔 {result['Ts']*1000:.4g} ms；{'9D含磁力计' if result['magnetometer_used'] else '6D不含磁力计'}。已应用单位倍率 gyro×{result['gyro_scale']:.5g}、acc×{result['acc_scale']:.5g}。这是双向离线结果。")
 
     def _noise_view_changed(self,*_):
         messages=[

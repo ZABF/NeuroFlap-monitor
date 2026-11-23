@@ -39,7 +39,7 @@ class AnalysisWindowTest(unittest.TestCase):
         self.assertFalse(self.window._busy,'background worker did not finish')
 
     def test_pages_and_async_quality_selection(self):
-        self.assertEqual(self.window.tabs.count(),3)
+        self.assertEqual(self.window.tabs.count(),4)
         self.window.run_quality();self.wait_job()
         self.assertEqual(self.window.quality_table.rowCount(),5)
         self.assertTrue(self.window.quality_results)
@@ -132,6 +132,14 @@ class AnalysisWindowTest(unittest.TestCase):
         self.assertEqual(self.window.reference_box.currentText(),'gyro_x.joint')
         self.assertEqual(self.window.model_box.currentIndex(),1)
         self.assertEqual(len(self.window.recordings),1)
+
+    def test_offline_vqf_page_runs_on_current_channels(self):
+        self.window.tabs.setCurrentIndex(3)
+        self.window.run_vqf();self.wait_job()
+        self.assertIsNotNone(self.window.vqf_result)
+        self.assertEqual(self.window.vqf_result['sample_count'],200)
+        self.assertTrue(self.window.vqf_result['future_samples_used'])
+        self.assertIn('双向',self.window.vqf_summary.text())
 
     def test_source_switch_clears_results_and_rejects_old_worker(self):
         state,current=self.follow()
