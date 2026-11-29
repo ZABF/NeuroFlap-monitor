@@ -815,6 +815,34 @@ class DataReceiverSessionLifecycleTest(unittest.TestCase):
         )
         r._process_udp_packet(packet, 1.0, {"remote_addr": self.peer})
 
+    def test_legacy_ack_requires_a_sent_legacy_request(self):
+        r = self.receiver
+        r.nf_want_connected = True
+        r._start_connect_attempt_(1000)
+        for packet_type in ("connect_ack", "busy_ack"):
+            with self.subTest(packet_type=packet_type), patch.object(
+                self.parser, "parse_packet", return_value={"type": packet_type}
+            ):
+                r._process_udp_packet(b"", 1.0, {})
+                self.assertTrue(r.nf_connecting)
+                self.assertEqual(r.nf_protocol, 0)
+
+        r.nf_v4_fallback = True
+        with patch.object(r, "_send_udp_packet", return_value=False):
+            self.assertFalse(r._send_connect_request())
+        with patch.object(self.parser, "parse_packet", return_value={"type": "connect_ack"}):
+            r._process_udp_packet(b"", 1.0, {})
+            self.assertTrue(r.nf_connecting)
+            self.assertEqual(r.nf_protocol, 0)
+
+            self.assertTrue(r._send_connect_request())
+            r._process_udp_packet(b"", 1.0, {})
+        self.assertTrue(r.nf_connected)
+        self.assertEqual(r.nf_protocol, self.parser.VERSION)
+
+        r._start_connect_attempt_(2000)
+        self.assertFalse(r.nf_v3_connect_request_sent)
+
     def test_wall_clock_steps_cannot_expire_live_v4_session(self):
         self._connected_v4()
         for wall_seconds in (1.0, 1_000_000_000.0):

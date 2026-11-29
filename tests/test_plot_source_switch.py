@@ -519,6 +519,49 @@ class PlotSourceSwitchTest(unittest.TestCase):
                 self.assertEqual(self.window.replay_unmapped_sample_count, 2)
                 self.assertTrue(all(math.isfinite(value) for value in self.window.plot_widget.viewRange()[0]))
 
+    def test_device_relative_replay_preserves_raw_source_on_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "legacy.csv")
+            samples = {
+                "name": "a", "clock_domain": "neuroflap",
+                "raw_timestamps": [100.0, 110.0], "sessions": [7, 7],
+                "values": [8.0, 9.0],
+            }
+            write_monitor_csv(path, [samples])
+            document = read_monitor_csv(path)
+            self.assertTrue(self.window._load_imported_series(
+                path, document.series, document.metadata, document.clock_models,
+            ))
+            self.assertIn("Device-relative time", self.window.active_source_label.text())
+            self.assertEqual(self.window.timeline.state, TimelineState.PAUSED)
+            self.assertEqual(self.window.data_model.get_time_bounds(), (100.0, 110.0))
+            self.assertEqual(self.window.data_model.get_series("a"), ([100.0, 110.0], [8.0, 9.0]))
+
+            output = os.path.join(directory, "reexport.csv")
+            self.window._write_monitor_csv(output)
+            saved = read_monitor_csv(output).series["a"]
+            for field in ("clock_domain", "raw_timestamps", "sessions", "values"):
+                self.assertEqual(saved[field], samples[field])
+            self.assertEqual(saved["unmapped_sessions"], (7,))
+
+    def test_device_relative_replay_requires_one_clock_and_one_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "legacy.csv")
+            samples = {
+                "name": "a", "clock_domain": "neuroflap",
+                "raw_timestamps": [100.0, 110.0], "sessions": [7, 7],
+                "values": [8.0, 9.0],
+            }
+            for second in ({"sessions": [8, 8]}, {"clock_domain": "ft"}):
+                with self.subTest(second=second):
+                    write_monitor_csv(path, [samples, {**samples, **second, "name": "b"}])
+                    document = read_monitor_csv(path)
+                    self.assertFalse(self.window._load_imported_series(
+                        path, document.series, document.metadata, document.clock_models,
+                    ))
+                    self.assertEqual(self.window.timeline.state, TimelineState.EMPTY)
+                    self.assertEqual(self.window.replay_unmapped_sample_count, 4)
+
     def test_live_pause_keeps_receiving_bounds_without_moving_playhead(self):
         self.window.timeline.begin_live()
         self.window.data_model.add_series(
