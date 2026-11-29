@@ -208,6 +208,7 @@ class DataReceiver:
         self.nf_tcp_port = 0
         self.nf_v4_open_attempts = 0
         self.nf_v4_fallback = False
+        self.nf_v3_connect_request_sent = False
         self.nf_connect_start_ms = 0.0
         self.nf_next_connect_req_ms = 0.0
         self.nf_last_connect_req_ms = 0.0
@@ -838,6 +839,7 @@ class DataReceiver:
         self.nf_session_id = 0
         self.nf_v4_open_attempts = 0
         self.nf_v4_fallback = False
+        self.nf_v3_connect_request_sent = False
         self.nf_v4_clock.stop_session()
         if self.running and not self._start_nfv3_diag_service_():
             self.nf_connecting = False
@@ -1560,6 +1562,7 @@ class DataReceiver:
             packet = self.nf_parser.build_connect_request()
         if self._send_udp_packet(packet):
             self.nf_last_connect_req_ms = time.monotonic() * 1000.0
+            self.nf_v3_connect_request_sent = self.nf_v4_fallback
             return True
         return False
 
@@ -2864,7 +2867,11 @@ class DataReceiver:
             return
 
         if packet["type"] == "connect_ack":
-            if not self.nf_want_connected or not self.nf_connecting:
+            if not (
+                self.nf_want_connected
+                and self.nf_connecting
+                and self.nf_v3_connect_request_sent
+            ):
                 return
             self.nf_protocol = self.nf_parser.VERSION
             self.nf_session_id = 0
@@ -2888,7 +2895,11 @@ class DataReceiver:
             return
 
         if packet["type"] == "busy_ack":
-            if not self.nf_want_connected or not self.nf_connecting:
+            if not (
+                self.nf_want_connected
+                and self.nf_connecting
+                and self.nf_v3_connect_request_sent
+            ):
                 return
             self.nf_connecting = False
             self.nf_connected = False

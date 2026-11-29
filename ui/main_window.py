@@ -23,7 +23,12 @@ from ui.clock_offset_plot import ClockOffsetPlot
 from data_model import DataModel
 from data_receiver import DataReceiver
 from data_transporter_thread import DataTransporterThread
-from monitor_csv import read_monitor_csv, write_monitor_csv, plottable_series
+from monitor_csv import (
+    can_replay_on_device_clock,
+    plottable_series,
+    read_monitor_csv,
+    write_monitor_csv,
+)
 from network_clock import ClockEstimatorStrategy
 from timeline_controller import TimelineController, TimelineState
 from ui.timeline_bar import TimelineBar
@@ -181,6 +186,7 @@ class PlotWindow(QWidget):
         self.active_capture_metadata = {}
         self._analysis_imported_series = None
         self._analysis_imported_epoch = None
+        self._analysis_imported_device_time = False
         self.replay_unmapped_sample_count = 0
         self.available_raw_variables = set()
         self.derived_health = {}
@@ -799,7 +805,7 @@ class PlotWindow(QWidget):
             for name,original in self._analysis_imported_series.items():
                 item=dict(original)
                 raw=original.get('raw_timestamps',())
-                if len(raw):
+                if len(raw) and not self._analysis_imported_device_time:
                     storage=self.data_model._series_storage(name)
                     if storage is not None:
                         bucket=storage[1]
@@ -1149,7 +1155,10 @@ class PlotWindow(QWidget):
         self.nf_local_ip_label.setText(f"{local_ip}")
 
         if state == "connected":
-            self.nf_status_label.setText("● Connected")
+            protocol = status.get("protocol_version")
+            self.nf_status_label.setText(
+                f"● Connected · NFv{protocol}" if protocol else "● Connected"
+            )
             set_semantic_state(self.nf_status_label, "success")
         elif state == "connecting":
             self.nf_status_label.setText("● Connecting")
@@ -1545,7 +1554,7 @@ class PlotWindow(QWidget):
             QMessageBox.warning(self, "Import failed", "No plottable variable series found in CSV.")
             return
 
-        self._load_imported_series(
+        relative_time = self._load_imported_series(
             path,
             series,
             document.metadata,
@@ -1554,7 +1563,9 @@ class PlotWindow(QWidget):
             analysis_series=document.series,
         )
         details = f"CSV imported:\n{path}\nvariables: {len(series)}"
-        if self.replay_unmapped_sample_count:
+        if relative_time:
+            details += "\nUsing device-relative time. Absolute clock alignment is unavailable."
+        elif self.replay_unmapped_sample_count:
             details += (
                 f"\n{self.replay_unmapped_sample_count} samples have no clock mapping."
                 "\nTheir raw data is retained; they are excluded from the aligned plot."
@@ -1642,6 +1653,15 @@ class PlotWindow(QWidget):
         self._hide_selected_hover_point()
         self._set_active_data_source(ActiveDataSource.replay(path))
         self.active_capture_metadata = dict(metadata or {})
+        use_raw_device_time = (
+            self.active_capture_metadata.get("version") == 4
+            and not clock_models
+            and not clock_observations
+            and can_replay_on_device_clock(series)
+        )
+        relative_time = use_raw_device_time or (
+            self.active_capture_metadata.get("timestamp_space") == "device_elapsed"
+        )
         self._set_available_raw_variables(series.keys())
 
         descriptors = []
@@ -1677,6 +1697,10 @@ class PlotWindow(QWidget):
             raw_timestamps = data.get("raw_timestamps", ())
             sessions = data.get("sessions", ())
             if raw_timestamps and sessions:
+                unmapped_sessions = data.get("unmapped_sessions", ())
+                if use_raw_device_time:
+                    timestamps = raw_timestamps
+                    unmapped_sessions = ()
                 domain = data.get("clock_domain", "monitor")
                 clock_source = (
                     self.data_receiver.NF_CLOCK_SOURCE
@@ -1691,9 +1715,9 @@ class PlotWindow(QWidget):
                     values=data["values"],
                     clock_src=clock_source,
                     reconstructed_timestamps=timestamps,
-                    unmapped_sessions=data.get("unmapped_sessions", ()),
+                    unmapped_sessions=unmapped_sessions,
                 )
-                unmapped = set(data.get("unmapped_sessions", ()))
+                unmapped = set(unmapped_sessions)
                 if unmapped:
                     self.replay_unmapped_sample_count += sum(
                         session in unmapped for session in sessions
@@ -1716,7 +1740,14 @@ class PlotWindow(QWidget):
                 clock_observations,
             )
 
-        if self.replay_unmapped_sample_count:
+        if relative_time:
+            self.active_source_label.setText(
+                f"{self.active_data_source.label} · Device-relative time"
+            )
+            self.active_source_label.setToolTip(
+                f"{path}\nShowing elapsed time on the device clock."
+            )
+        elif self.replay_unmapped_sample_count:
             self.active_source_label.setText(
                 f"{self.active_data_source.label} · "
                 f"{self.replay_unmapped_sample_count} samples unaligned"
@@ -1754,10 +1785,14 @@ class PlotWindow(QWidget):
         self.plot_widget.enableAutoRange(axis=1, enable=False)
         self.refresh_all_curves(visible_only=True)
         import copy
-        self._analysis_imported_series=copy.deepcopy(analysis_series if analysis_series is not None else series)
-        self._analysis_imported_epoch=self.data_model.epoch
+        self._analysis_imported_series = copy.deepcopy(
+            analysis_series if analysis_series is not None else series
+        )
+        self._analysis_imported_epoch = self.data_model.epoch
+        self._analysis_imported_device_time = use_raw_device_time
         if self.analysis_window is not None:
-            QTimer.singleShot(0,self.analysis_window._poll_source)
+            QTimer.singleShot(0, self.analysis_window._poll_source)
+        return relative_time
 
     def update_capture_plot(self):
         if self.waveform_capture_window:

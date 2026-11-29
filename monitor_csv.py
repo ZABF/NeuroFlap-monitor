@@ -95,6 +95,25 @@ class MonitorCsvDocument:
     clock_observations: tuple = field(default_factory=tuple)
 
 
+def can_replay_on_device_clock(series):
+    """Check that all samples share one device clock and one unmapped session."""
+    device_session = None
+    for data in series.values():
+        domain = data.get("clock_domain", "monitor")
+        sessions = data.get("sessions", ())
+        if not sessions or not data.get("raw_timestamps") or domain == "monitor":
+            return False
+        session = sessions[0]
+        if data.get("unmapped_sessions") != (session,) or any(
+            item != session for item in sessions
+        ):
+            return False
+        if device_session is not None and device_session != (domain, session):
+            return False
+        device_session = (domain, session)
+    return device_session is not None
+
+
 def _finite_number(value):
     try:
         number = float(value)
