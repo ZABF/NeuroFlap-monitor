@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import (QComboBox, QDialog, QFileDialog, QHBoxLayout,
                              QLabel, QMessageBox, QPushButton, QSizePolicy,
                              QSpinBox, QVBoxLayout)
 import buffer_protocol as wire
+from ui.theme import PLOT_BG_HEX, set_semantic_state
 
 
 def image_from_payload(fmt, data):
@@ -33,7 +34,7 @@ class BufferViewer(QDialog):
         super().__init__(parent)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setWindowTitle(f"Buffer viewer  ·  {host}")
-        self.resize(800, 566)
+        self.resize(840, 600)
         self.host = host
         self.socket = None
         self.image = QImage()
@@ -42,6 +43,7 @@ class BufferViewer(QDialog):
         self.sources = QComboBox()
         self.encoding = QComboBox()
         self.encoding.addItems(["Original", "JPEG"])
+        self.quality_label = QLabel("Quality")
         self.quality = QSpinBox()
         self.quality.setRange(1, 100)
         self.quality.setValue(75)
@@ -54,20 +56,34 @@ class BufferViewer(QDialog):
         self.save = QPushButton("Save frame…")
         self.status = QLabel()
         self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.sources.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.sources.setMinimumContentsLength(20)
+        self.encoding.setToolTip("Original keeps the source payload. JPEG compresses gray frames on the board.")
+        self.fps.setToolTip("Maximum preview rate. Native requests every available frame.")
         self.preview = QLabel("Select a source")
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setMinimumSize(320, 200)
         self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.preview.setStyleSheet("background:#090b0e; border-radius:6px;")
+        self.preview.setStyleSheet(f"background:{PLOT_BG_HEX}; border-radius:6px;")
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         top.addWidget(self.sources, 1)
         top.addWidget(self.refresh)
         layout.addLayout(top)
         bar = QHBoxLayout()
-        for control in (self.encoding, QLabel("Quality"), self.quality,
-                        QLabel("FPS"), self.fps, self.stream, self.snap, self.save):
-            bar.addWidget(control)
+        bar.addWidget(self.encoding)
+        bar.addSpacing(8)
+        bar.addWidget(self.quality_label)
+        bar.addWidget(self.quality)
+        bar.addSpacing(8)
+        bar.addWidget(QLabel("Max FPS"))
+        bar.addWidget(self.fps)
+        bar.addStretch(1)
+        bar.addWidget(self.stream)
+        bar.addWidget(self.snap)
+        bar.addWidget(self.save)
         layout.addLayout(bar)
         layout.addWidget(self.preview, 1)
         layout.addWidget(self.status)
@@ -86,7 +102,8 @@ class BufferViewer(QDialog):
     def clear_frame(self):
         self.payload = b""
         self.image = QImage()
-        self.preview.setText("No frame")
+        self.preview.setText("Choose Preview or Snapshot" if self.sources.count() else "No source")
+        self.status.clear()
         self.update_controls()
 
     def update_controls(self):
@@ -98,9 +115,13 @@ class BufferViewer(QDialog):
         self.sources.setEnabled(idle)
         self.refresh.setEnabled(idle)
         self.encoding.setEnabled(idle and can_encode)
-        self.quality.setEnabled(idle and self.encoding.currentIndex() == wire.JPEG)
+        use_quality = self.encoding.currentIndex() == wire.JPEG
+        self.quality_label.setVisible(use_quality)
+        self.quality.setVisible(use_quality)
+        self.quality.setEnabled(idle and use_quality)
         self.fps.setEnabled(idle)
         self.stream.setText("Preview" if idle else "Stop")
+        set_semantic_state(self.stream, "accent" if idle else "warning")
         self.snap.setEnabled(idle and source is not None)
         self.save.setEnabled(idle and bool(self.payload))
         self.stream.setEnabled(not idle or source is not None)
@@ -119,7 +140,7 @@ class BufferViewer(QDialog):
         self.op = op
         self.reader = wire.Reader()
         self.frames = 0
-        self.started = time.monotonic()
+        self.started = None
         self.socket = sock = QTcpSocket(self)
         self.clear_frame()
         self.status.setText("Connecting…")
@@ -158,7 +179,7 @@ class BufferViewer(QDialog):
                         raise ValueError("Expected source description")
                     port = wire.Source.parse(msg.payload)
                     self.sources.addItem(f"{port.name} / {port.semantic}   ·   {port.format}"
-                                         f"   ·   {port.capacity:,} B", port)
+                                         f"   ·   capacity {port.capacity:,} B", port)
                     continue
                 if msg.kind != wire.FRAME or msg.encoding != self.encoding.currentIndex():
                     raise ValueError("Unexpected frame type")
@@ -168,13 +189,18 @@ class BufferViewer(QDialog):
                 self.payload = msg.payload
                 self.draw()
                 self.frames += 1
-                info = (f"#{msg.sequence}     {msg.timestamp_us:,} µs     "
-                        f"{len(msg.payload):,} B     {self.format}")
+                size = "" if self.image.isNull() else f"{self.image.width()} × {self.image.height()}     "
+                info = (f"{size}{self.format}     {len(msg.payload):,} B     "
+                        f"#{msg.sequence}     {msg.timestamp_us:,} µs")
                 if self.op == wire.SNAPSHOT:
                     self.stop(info)
                     return
-                rate = self.frames / max(0.001, time.monotonic() - self.started)
-                self.status.setText(f"{info}     {rate:.1f} FPS")
+                now = time.monotonic()
+                if self.started is None:
+                    self.started = now
+                elapsed = now - self.started
+                rate = f"     {(self.frames - 1) / elapsed:.1f} FPS" if elapsed >= .5 else ""
+                self.status.setText(info + rate)
         except ValueError as exc:
             self.stop(str(exc))
 
