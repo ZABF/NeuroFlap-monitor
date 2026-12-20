@@ -239,6 +239,23 @@ class PlotSourceSwitchTest(unittest.TestCase):
     def test_window_minimum_width_fits_wide_desktop_viewport(self):
         self.assertLessEqual(self.window.minimumSizeHint().width(), 1600)
 
+    def test_analysis_dynamics_comparisons_include_transformed_main_expressions(self):
+        from ui.curve_expression import CurveExpressionParser
+        series=_series('A',[1.,2.,3.])
+        self.window._load_imported_series('/missing/fit.csv',series)
+        self.window.create_derived_curve('calc','[A] * 2',CurveExpressionParser('[A] * 2').parse())
+        self.window.curve_transforms['A']={'phase_ms':10.,'scale':3.,'offset':5.}
+        self.window._invalidate_curve_render_state()
+        recording=self.window._analysis_recording()
+        references=self.window._analysis_comparison_curves(recording)
+        self.assertEqual(recording.channels['A'].values.tolist(),[1.,2.,3.])
+        self.assertEqual(references['A'].values.tolist(),[8.,11.,14.])
+        self.assertAlmostEqual(references['A'].time[0]-recording.channels['A'].time[0],.01)
+        self.assertEqual(references['calc'].values.tolist(),[16.,22.,28.])
+        self.assertEqual(references['calc'].metadata['expression'],'[A] * 2')
+        self.window.open_analysis()
+        self.assertIn('calc',self.window.analysis_window.dynamics_page.references)
+
     def test_auto_x_off_refreshes_new_source_revisions(self):
         self.window.plot_state = self.window.plot_state.RUNNING
         self.window.auto_scroll_enabled = False
@@ -752,6 +769,28 @@ class PlotSourceSwitchTest(unittest.TestCase):
             self.window.activate_live_dataflow_export_descriptors(descriptors, "192.168.4.1", 28080)
         )
         self.assertEqual(self.window.active_data_source.kind, "none")
+
+    def test_live_reconnect_clears_previous_task_catalogue_preserves_workspace(self):
+        self.window._live_activation_requested=True
+        self.window.activate_live_dataflow_export_descriptors(_task_descriptors(),'10.88.2.100',28080)
+        ast=CurveExpressionParser('[MadgwickTask.output.yaw] * 2').parse()
+        self.window.create_derived_curve('my_yaw','[MadgwickTask.output.yaw] * 2',ast)
+        self.window.nf_ip_input.setText('10.88.2.105')
+        self.window.data_receiver.connect_nfv3=lambda *_:None
+        self.window.connect_nfv3()
+        self.assertNotIn('Task/5',self.window.dataflow_export_sections)
+        self.assertNotIn('MadgwickTask.output.yaw',self.window.available_raw_variables)
+        self.assertIn('my_yaw',self.window.curve_specs)
+        self.assertFalse(self.window.derived_health['my_yaw'].valid)
+        self.window.activate_live_dataflow_export_descriptors([{'var_name':'New.output.x','section':'New'}],'10.88.2.105',28080)
+        self.assertIn('New.output.x',self.window.curves)
+        self.assertNotIn('MadgwickTask.output.yaw',self.window.curves)
+
+    def test_connecting_does_not_clear_replay_before_new_schema_arrives(self):
+        self.window._load_imported_series('/missing/replay.csv',_series('A',[1.,2.]))
+        self.window.begin_live_schema_sync()
+        self.assertEqual(self.window.active_data_source.kind,'replay')
+        self.assertIn('A',self.window.curves)
 
     def test_connection_and_status_controls_use_separate_rows(self):
         connection_widgets = [

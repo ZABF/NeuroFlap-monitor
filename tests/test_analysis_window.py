@@ -39,7 +39,7 @@ class AnalysisWindowTest(unittest.TestCase):
         self.assertFalse(self.window._busy,'background worker did not finish')
 
     def test_pages_and_async_quality_selection(self):
-        self.assertEqual(self.window.tabs.count(),4)
+        self.assertEqual(self.window.tabs.count(),5)
         self.window.run_quality();self.wait_job()
         self.assertEqual(self.window.quality_table.rowCount(),5)
         self.assertTrue(self.window.quality_results)
@@ -63,6 +63,64 @@ class AnalysisWindowTest(unittest.TestCase):
         items=[i for i in self.window.timing_plot.items() if hasattr(i,'toolTip') and 'Trigger:' in i.toolTip()]
         self.assertTrue(items)
         self.assertIn('执行时长',items[0].toolTip())
+
+    def test_servo_fit_export_and_source_clear(self):
+        t=np.arange(200)*.01
+        name='PwmServoTask.output.left_deg'
+        self.window.add_recording(Recording('servo',{name:Channel(name,t,10*np.sin(t),unit='deg')}))
+        self.assertEqual(self.window.servo_channel.currentText(),name)
+        self.window.run_servo();self.wait_job()
+        self.assertIsNotNone(self.window.servo_result)
+        self.assertTrue(self.window.export_button.isEnabled())
+        self.assertIn(name,self.window.servo_summary.text())
+        with tempfile.TemporaryDirectory() as folder:
+            with patch('ui.analysis_window.QFileDialog.getExistingDirectory',return_value=folder):
+                self.window.export();self.wait_job()
+            out=next(Path(folder).glob('analysis_*'))
+            for file in ['servo_fit.csv','servo_native.csv','servo_splines.npz','servo_angle.png']:
+                self.assertTrue((out/file).is_file(),file)
+        self.window._clear_current_recording()
+        self.assertIsNone(self.window.servo_result)
+        self.assertFalse(self.window.export_button.isEnabled())
+        self.assertFalse(self.window.servo_plots[0].listDataItems())
+
+    def test_dynamics_runs_with_both_fits_compares_and_exports(self):
+        from tests.test_dynamics import write_model
+        t=np.arange(200)*.01
+        left='PwmServoTask.output.left_deg';right='PwmServoTask.output.right_deg'
+        self.window.add_recording(Recording('paired servo',{
+            left:Channel(left,t,10*np.sin(t),unit='deg'),right:Channel(right,t,8*np.cos(t),unit='deg'),
+            'measured_roll':Channel('measured_roll',t,np.zeros(len(t)),unit='deg')}))
+        page=self.window.dynamics_page
+        self.assertEqual(page.left.currentText(),left);self.assertEqual(page.right.currentText(),right)
+        page.duration.setValue(.1)
+        errors=[];self.window._failed=errors.append
+        with tempfile.TemporaryDirectory() as folder:
+            page.model_path.setText(str(write_model(folder)));page.run();self.wait_job()
+            self.assertFalse(errors,errors);self.assertIsNotNone(page.result)
+            self.assertEqual(set(f['channel'] for f in page.result['servo_fits'].values()),{left,right})
+            self.assertEqual(page.result['states'].shape,(11,13))
+            page.reference.setCurrentIndex(page.reference.findData('measured_roll'));page.add_comparison()
+            self.assertEqual(len(page.result['comparisons']),1)
+            self.assertEqual(len(page.plots[0].listDataItems()),2)
+            with patch('ui.analysis_window.QFileDialog.getExistingDirectory',return_value=folder):
+                self.window.export();self.wait_job()
+            out=next(Path(folder).glob('analysis_*'))
+            self.assertTrue((out/'dynamics.csv').is_file());self.assertTrue((out/'dynamics_attitude_deg_0.png').is_file())
+        self.window._clear_current_recording()
+        self.assertIsNone(page.result)
+        self.assertFalse(page.plots[0].listDataItems())
+
+    def test_dynamics_live_refresh_keeps_servo_bindings_and_drops_old_fits(self):
+        state,current=self.follow()
+        page=self.window.dynamics_page
+        page.left.setCurrentText('gyro_x.measured');page.right.setCurrentText('gyro_x.joint')
+        self.window.servo_result={'channel':'stale'}
+        state['revision']=2
+        self.window._capture_main_source()
+        self.assertEqual(page.left.currentText(),'gyro_x.measured')
+        self.assertEqual(page.right.currentText(),'gyro_x.joint')
+        self.assertIsNone(self.window.servo_result)
 
     def test_paired_binding_and_async_noise(self):
         self.window.measured_box.setCurrentText('gyro_x.measured')
@@ -132,14 +190,6 @@ class AnalysisWindowTest(unittest.TestCase):
         self.assertEqual(self.window.reference_box.currentText(),'gyro_x.joint')
         self.assertEqual(self.window.model_box.currentIndex(),1)
         self.assertEqual(len(self.window.recordings),1)
-
-    def test_offline_vqf_page_runs_on_current_channels(self):
-        self.window.tabs.setCurrentIndex(3)
-        self.window.run_vqf();self.wait_job()
-        self.assertIsNotNone(self.window.vqf_result)
-        self.assertEqual(self.window.vqf_result['sample_count'],200)
-        self.assertTrue(self.window.vqf_result['future_samples_used'])
-        self.assertIn('双向',self.window.vqf_summary.text())
 
     def test_source_switch_clears_results_and_rejects_old_worker(self):
         state,current=self.follow()

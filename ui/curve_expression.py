@@ -1,5 +1,7 @@
 import math
 
+from derived.curves import FUNCTIONS, request_for
+
 
 class CurveExpressionError(ValueError):
     pass
@@ -157,6 +159,12 @@ def expression_validation_errors(node):
     if name == "soomth":
         name = "smooth"
     args = node[2]
+    if name in FUNCTIONS:
+        try:
+            request_for(node)
+        except ValueError as error:
+            return [str(error)]
+        return []
     expected = {
         "d": (1,),
         "smooth": (2,),

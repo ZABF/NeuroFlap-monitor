@@ -1,5 +1,4 @@
 """Quality, causal task intervals and residual analysis, using NumPy only."""
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import csv
 import hashlib
@@ -9,35 +8,7 @@ from statistics import NormalDist
 
 import numpy as np
 
-
-@dataclass
-class Channel:
-    name: str
-    time: np.ndarray  # seconds on the explicit dataset time base
-    values: np.ndarray
-    sessions: np.ndarray = field(default_factory=lambda: np.array([], dtype=int))
-    unit: str = ''
-    domain: str = 'recording'
-    metadata: dict = field(default_factory=dict)
-
-    def __post_init__(self):
-        self.time = np.asarray(self.time, dtype=float).copy()
-        self.values = np.asarray(self.values, dtype=float).copy()
-        if not len(self.sessions):
-            self.sessions = np.ones(len(self.time), dtype=int)
-        else:
-            self.sessions = np.asarray(self.sessions, dtype=int).copy()
-        if not (len(self.time) == len(self.values) == len(self.sessions)):
-            raise ValueError('Channel arrays differ in length: ' + self.name)
-
-
-@dataclass
-class Recording:
-    label: str
-    channels: dict
-    metadata: dict = field(default_factory=dict)
-    source: str = ''
-    source_hash: str = ''
+from monitor_recording import Channel, Recording, recording_from_series
 
 
 def digest(path):
@@ -45,40 +16,6 @@ def digest(path):
         h=hashlib.sha256()
         for block in iter(lambda:stream.read(1<<20),b''):h.update(block)
         return h.hexdigest()
-
-
-def recording_from_series(label, series, metadata=None, source='', source_hash=''):
-    """Monitor uses ms. Convert all aligned timestamps using one shared origin.
-
-    A channel with any unmapped timestamp uses its *complete* native time axis;
-    never mix mapped and native values into one trajectory.
-    """
-    metadata = dict(metadata or {})
-    origin = float(metadata.get('time_origin_unix_us', 0) or 0) / 1e6
-    if not origin:
-        finite = [np.asarray(d.get('timestamps', []), float) for d in series.values()]
-        finite = [a[np.isfinite(a)] for a in finite if len(a)]
-        finite = [a for a in finite if len(a)]
-        origin = min(a.min() for a in finite)/1000 if finite else 0.
-    channels = {}
-    for name, d in series.items():
-        aligned = np.asarray(d.get('timestamps', []), float)/1000-origin
-        raw = np.asarray(d.get('raw_timestamps', []), float)/1000
-        unmapped = bool(d.get('unmapped_sessions', ()))
-        use_raw = len(raw) == len(aligned) and unmapped
-        time = raw if use_raw else aligned
-        domain = ('native:' + d.get('clock_domain', 'unknown')) if use_raw else 'aligned'
-        cm = {k: v for k, v in d.items() if k not in ['timestamps', 'values', 'raw_timestamps', 'sessions']}
-        cm['time_basis'] = 'native source seconds (unmapped)' if use_raw else 'aligned seconds minus recording origin'
-        channels[name] = Channel(name, time, d['values'], d.get('sessions', []), d.get('unit', ''), domain, cm)
-    metadata['analysis_time_origin_s'] = origin
-    if not source_hash:
-        fingerprint=hashlib.sha256()
-        for name,c in sorted(channels.items()):
-            fingerprint.update(name.encode())
-            for values in [c.time,c.values,c.sessions]:fingerprint.update(values.tobytes())
-        source_hash=fingerprint.hexdigest()
-    return Recording(label, channels, metadata, source, source_hash)
 
 
 def load_recording(path):
@@ -332,115 +269,6 @@ def noise_features(aligned, max_gap_s=.05, model=None, seed=123):
         temporal_note='Only >=32-point blocks, RMS dt jitter <=5% and max <=20%; each block demeaned; no gap/session bridging. PSD is one-sided Hann-window Welch density. Model comparison is descriptive, not a fitted or validated calibration.')
 
 
-def _vqf_quat_to_euler(quat):
-    """Return XYZ roll/pitch/yaw radians from scalar-first VQF quaternions."""
-    q=np.asarray(quat,float);w,x,y,z=q.T
-    sinr=2*(w*x+y*z);cosr=1-2*(x*x+y*y);roll=np.arctan2(sinr,cosr)
-    sinp=np.clip(2*(w*y-z*x),-1.,1.);pitch=np.arcsin(sinp)
-    siny=2*(w*z+x*y);cosy=1-2*(y*y+z*z);yaw=np.arctan2(siny,cosy)
-    return np.column_stack((roll,pitch,yaw))
-
-
-def _strict_vqf_vector(channels, max_match_gap_s=.002):
-    """Align independently timestamped XYZ channels without fabricating samples."""
-    if len(channels)!=3:raise ValueError('VQF needs exactly three channels per vector')
-    base=channels[0];times=[];values=[];sessions=[]
-    for i,t in enumerate(base.time):
-        if not np.isfinite(t):continue
-        row=[];ok=True;sid=int(base.sessions[i])
-        for c in channels:
-            at=int(np.searchsorted(c.time,t))
-            candidates=[j for j in (at-1,at) if 0<=j<len(c.time)]
-            if not candidates:ok=False;break
-            j=min(candidates,key=lambda j:abs(c.time[j]-t))
-            if (abs(c.time[j]-t)>max_match_gap_s or int(c.sessions[j])!=sid or not np.isfinite(c.values[j])):
-                ok=False;break
-            row.append(float(c.values[j]))
-        if ok:times.append(float(t));values.append(row);sessions.append(sid)
-    if len(times)<2:raise ValueError('VQF found fewer than two common finite XYZ samples')
-    return np.asarray(times),np.asarray(values),np.asarray(sessions,int)
-
-
-def offline_vqf(recording, gyro_names, acc_names, mag_names=None, *, max_match_gap_s=.002,
-                min_block_samples=32, params=None, gyro_scale=None, acc_scale=None,
-                mag_scale=None):
-    """Run the published VQF acausal/offline implementation on contiguous blocks.
-
-    VQF requires a contiguous, uniform-rate array. This adapter aligns XYZ
-    channels on existing timestamps, splits sessions/gaps, and runs each block
-    independently; it never interpolates or bridges missing data. The returned
-    quaternions are scalar-first [w,x,y,z], body-to-world as defined by VQF.
-    ``vqf==2.1.2`` is an explicit runtime dependency. Future samples are used,
-    so this result is diagnostic/offline-only and cannot represent a real-time
-    estimator.
-    """
-    try:
-        import vqf
-    except ImportError as error:
-        raise RuntimeError('Offline VQF requires the vqf package (install vqf==2.1.2)') from error
-    gyro=[recording.channels[n] for n in gyro_names];acc=[recording.channels[n] for n in acc_names]
-    def infer_scale(channels,kind,explicit):
-        if explicit is not None:return float(explicit)
-        unit=' '.join(c.unit.lower() for c in channels)
-        if kind=='gyro' and ('dps' in unit or 'deg' in unit):return np.pi/180.
-        if kind=='acc' and (unit.strip()=='g g g' or unit.strip().endswith(' g') or unit.strip()=='g'):return 9.80665
-        return 1.
-    gyro_factor=infer_scale(gyro,'gyro',gyro_scale);acc_factor=infer_scale(acc,'acc',acc_scale)
-    gt,g,s=_strict_vqf_vector(gyro,max_match_gap_s);at,a,sa=_strict_vqf_vector(acc,max_match_gap_s)
-    # Use the gyro clock, matching acceleration by nearest timestamp/session.
-    rows=[];acc_rows=[]
-    for i,t in enumerate(gt):
-        at_idx=int(np.searchsorted(at,t));cand=[j for j in (at_idx-1,at_idx) if 0<=j<len(at)]
-        if not cand:continue
-        j=min(cand,key=lambda j:abs(at[j]-t))
-        if abs(at[j]-t)>max_match_gap_s or sa[j]!=s[i]:continue
-        rows.append(i);acc_rows.append(j)
-    if len(rows)<2:raise ValueError('VQF gyro/accel timestamps do not overlap')
-    gt=gt[rows];g=g[rows]*gyro_factor;a=a[acc_rows]*acc_factor;s=s[rows]
-    mag=None
-    if mag_names:
-        mag_channels=[recording.channels[n] for n in mag_names];mt,m,ms=_strict_vqf_vector(mag_channels,max_match_gap_s)
-        m=m*infer_scale(mag_channels,'mag',mag_scale)
-    dt=np.diff(gt);positive=dt[(dt>0)&np.isfinite(dt)]
-    if not len(positive):raise ValueError('VQF has no positive sample interval')
-    Ts=float(np.median(positive));blocks=[];start=0
-    for i in range(1,len(gt)):
-        if s[i]!=s[i-1] or gt[i]<=gt[i-1] or gt[i]-gt[i-1]>1.5*Ts:
-            if i-start>=min_block_samples:blocks.append((start,i))
-            start=i
-    if len(gt)-start>=min_block_samples:blocks.append((start,len(gt)))
-    if not blocks:raise ValueError(f'No contiguous VQF block has {min_block_samples} samples')
-    fields=dict(time_s=[],session=[],quat6D=[],bias=[],biasSigma=[],restDetected=[],euler_xyz=[])
-    if mag_names:fields.update(quat9D=[],delta=[],magDistDetected=[])
-    for lo,hi in blocks:
-        block_mag=None
-        if mag_names:
-            block_mag=np.empty((hi-lo,3),float);block_mag[:]=np.nan
-            for k,t in enumerate(gt[lo:hi]):
-                j=int(np.searchsorted(mt,t));cand=[q for q in (j-1,j) if 0<=q<len(mt)]
-                if cand:
-                    q=min(cand,key=lambda q:abs(mt[q]-t))
-                    if abs(mt[q]-t)<=max_match_gap_s and ms[q]==s[lo+k]:block_mag[k]=m[q]
-            if not np.isfinite(block_mag).all():block_mag=None
-        out=vqf.offlineVQF(np.asarray(g[lo:hi],float),np.asarray(a[lo:hi],float),block_mag,Ts,params)
-        q6=np.asarray(out['quat6D'],float)
-        fields['time_s'].extend(gt[lo:hi]);fields['session'].extend(s[lo:hi]);fields['quat6D'].extend(q6)
-        fields['bias'].extend(np.asarray(out['bias'],float));fields['biasSigma'].extend(np.asarray(out['biasSigma'],float));fields['restDetected'].extend(np.asarray(out['restDetected'],bool));fields['euler_xyz'].extend(_vqf_quat_to_euler(q6))
-        if mag_names:
-            if 'quat9D' not in out:raise ValueError('VQF did not return 9D output; check finite magnetometer alignment')
-            fields['quat9D'].extend(np.asarray(out['quat9D'],float));fields['delta'].extend(np.asarray(out['delta'],float));fields['magDistDetected'].extend(np.asarray(out['magDistDetected'],bool))
-    result={k:np.asarray(v) for k,v in fields.items()}
-    result.update(dict(Ts=Ts,blocks=np.asarray(blocks,int),sample_count=len(result['time_s']),
-        mode='offline_acausal_bidirectional',future_samples_used=True,magnetometer_used=bool(mag_names),
-        gyro_channels=list(gyro_names),acc_channels=list(acc_names),mag_channels=list(mag_names or []),
-        max_match_gap_s=max_match_gap_s,min_block_samples=min_block_samples,
-        gyro_scale=gyro_factor,acc_scale=acc_factor,mag_scale=(infer_scale(mag_channels,'mag',mag_scale) if mag_names else None),
-        limitations=['VQF is offline/acausal and uses future samples.',
-                     'Blocks are run independently; no gap/session is bridged.',
-                     'No absolute yaw reference exists in 6D mode; yaw remains an integrated heading.']))
-    return result
-
-
 def residual_covariance(recording,bindings,max_gap_s=.05):
     """Match residual axes at exact (session,timestamp); no invented covariance."""
     columns=[];names=[]
@@ -504,7 +332,7 @@ def jsonable(value):
     return value
 
 
-def export_analysis(parent,recording,quality_results=None,timing=None,noise=None,config=None,comparison=None):
+def export_analysis(parent,recording,quality_results=None,timing=None,noise=None,config=None,comparison=None,*,servo=None,dynamics=None):
     """New immutable run directory; no captures or previous attempts overwritten."""
     run_id=datetime.now(timezone.utc).strftime('analysis_%Y%m%dT%H%M%S_%fZ')
     out=Path(parent)/run_id;out.mkdir(parents=True,exist_ok=False)
@@ -525,6 +353,12 @@ def export_analysis(parent,recording,quality_results=None,timing=None,noise=None
             measurement=float(a['measurement'][i]),reference=float(a['reference'][i]),bias=float(a['bias'][i]),
             residual=float(a['residual'][i]),valid=bool(a['valid'][i])) for i in range(len(a['time']))])
     if comparison:save('comparison.json',comparison)
+    if servo:
+        from .servo_export import export_servo_fit
+        export_servo_fit(out,servo)
+    if dynamics:
+        from .dynamics import export_dynamics
+        export_dynamics(out,dynamics)
     if not recording.source:
         snapshot={};descriptors={}
         for index,(name,c) in enumerate(recording.channels.items()):
@@ -537,9 +371,18 @@ def export_analysis(parent,recording,quality_results=None,timing=None,noise=None
     if quality_results:effective_config['quality']={name:r['config'] for name,r in quality_results.items()}
     if timing:effective_config['timing']=timing['config']
     if noise:effective_config['noise']=noise['config']
+    if servo:effective_config['servo']=dict(servo['config'],channel=servo['channel'],input_unit=servo['input_unit'],input_scale=servo['input_scale'])
+    if dynamics:effective_config['dynamics']=dynamics['config']
+    root = Path(__file__).parents[1]
+    code_files = [Path(__file__), root/'monitor_csv.py', root/'monitor_recording.py', root/'ui/analysis_window.py']
+    if servo or dynamics:
+        code_files.extend([Path(__file__).with_name('servo_export.py'), root/'derived/servo.py',
+                           root/'derived/servo_trajectory.py'])
+    if dynamics:
+        code_files.extend([Path(__file__).with_name('dynamics.py'), root/'ui/dynamics_analysis.py'])
     save('manifest.json',dict(analysis_id=run_id,recording=recording.label,source=recording.source,
         source_hash=recording.source_hash,metadata=recording.metadata,config=effective_config,
-        code_sha256={p.name:digest(p) for p in [Path(__file__),Path(__file__).parents[1]/'monitor_csv.py',Path(__file__).parents[1]/'ui/analysis_window.py']},
-        files_sha256={p.name:digest(p) for p in out.iterdir() if p.is_file()},
+        code_sha256={p.name:digest(p) for p in code_files},
+        files_sha256={str(p.relative_to(out)):digest(p) for p in out.rglob('*') if p.is_file()},
         limitations='Joint residuals are same-source fit differences, not independent sensor truth. Timeline order is time-based association, not proof of task dependency.'))
     return out

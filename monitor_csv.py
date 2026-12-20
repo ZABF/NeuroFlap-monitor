@@ -466,7 +466,11 @@ def _column_pairs(headers, version, descriptors):
         return pairs
 
     for index, header in enumerate(headers):
-        if header.endswith("_time_ms"):
+        if version == 0 and header.endswith("_time_us"):
+            name = header[:-8]
+            value_name = f"{name}_value"
+            unit = "us"
+        elif header.endswith("_time_ms"):
             name = header[:-8]
             value_name = f"{name}_value"
             unit = "ms"

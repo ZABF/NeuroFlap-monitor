@@ -1,8 +1,6 @@
 # Offline Analysis
 
-Open **Analysis…** in Monitor's plot control row. The independent window has four pages: 数据质量 (quality), 任务时序 (task timeline), 传感器噪声 (sensor residuals/noise), and 离线 VQF. This version adds analysis tools; ESKF/RTS, Joint and neural-network functions remain separate tasks.
-
-The compact UI names these pages **数据质量**, **任务时序**, **传感器噪声**, and **离线 VQF**. In Monitor, select/import a recording or receive live data in the main window, then open Analysis and use the page's one primary action. The embedded Analysis UI follows that source; it has no independent file picker, data-pair picker or recording selector. **刷新数据** takes a new main-buffer snapshot. Paths and detailed provenance are available by hovering the source description. **导出结果…** becomes available after calculation.
+Open **Derived…** for physical time-series transforms. Open **Analysis…** in the plot controls for five diagnostic pages covering 数据质量, 任务时序, 传感器噪声, 舵角拟合质量 and 动力学递推. The embedded window follows the main recording or live buffer. **刷新数据** takes a new snapshot and **导出结果…** saves completed reports.
 
 Settings are initially collapsed. Quality uses a searchable three-column channel list with problems expanded on demand. The task timeline hides binding rows in **任务与时间设置** and keeps cycle navigation beside the main plot. Noise uses a left input sidebar and a large result area; time/unit/bias settings, optional model comparison, and detailed statistics are independently expandable. Only parameters relevant to the selected Gaussian/Student-t/AR(1) model appear. Four headline metrics show the current recording; model and external-recording details remain available in the full statistics section. These layout changes do not change analysis algorithms or export data.
 
@@ -13,7 +11,7 @@ python tools/open_analysis.py
 python tools/open_analysis.py --csv path/to/capture.csv
 ```
 
-The feature uses existing NumPy, PyQt5 and pyqtgraph dependencies; it adds no SciPy requirement. CSV loading, quality scans, residual computation and numerical export run in a worker. **取消本次结果** discards pending results, then waits for the current computation to finish; an export that has already started may still create its new run directory. Closing the embedded tool hides it; Monitor waits for outstanding work on application shutdown.
+The feature uses NumPy, PyQt5 and pyqtgraph, plus `vqf==2.1.2` for offline VQF and `scipy==1.10.1` for servo spline fitting. CSV loading, quality scans, residual computation and numerical export run in a worker. **取消本次结果** discards pending results, then waits for the current computation to finish; an export that has already started may still create its new run directory. Closing the embedded tool hides it; Monitor waits for outstanding work on application shutdown.
 
 ## Data sources
 
@@ -32,15 +30,92 @@ The snapshot contains original source channels and current clock mapping, not ma
 
 Raw captures and earlier exported analysis runs are never rewritten.
 
-## Offline VQF
+## Derived functions
 
-The **离线 VQF** page selects three gyro axes and three accelerometer axes from the current main-window snapshot. It prefers `SensorTask.output.gyro_*` and `SensorTask.output.acc_*` when several derived copies exist. Units are converted from `dps`/`deg/s` to rad/s and from `g` to m/s²; the applied multipliers are shown after a run. Optionally enable magnetometer XYZ for 9D mode. It aligns existing channel timestamps, splits sessions and gaps, and runs `vqf.offlineVQF` independently on each contiguous block. It does not interpolate, extrapolate or bridge missing data. The output includes scalar-first `[w,x,y,z]` quaternions, XYZ roll/pitch/yaw display, gyro-bias estimates, rest flags and (9D) magnetic disturbance outputs. The package dependency is pinned to `vqf==2.1.2`.
+Open **Derived…**, choose a function in the **Offline** row, then click **Insert function**.
+For servo curves, choose the measured angle from the variable list first.
+For VQF, choose 6D or 9D and check the axis references. The editor prefers
+`SensorTask.output` and keeps the chosen names in the expression across refreshes.
 
-This is the published VQF offline/acausal algorithm: future samples are used to calculate the current estimate. It is appropriate for an offline orientation reference or comparison with Joint/ESKF; it is not a real-time estimator and must not be silently used as a live control signal. Six-axis mode has no absolute yaw reference; 9D mode remains subject to magnetic disturbance rejection. Blocks and their parameters are recorded in the Analysis run configuration.
+| Expression | Output |
+|---|---|
+| `servo_angle([PwmServoTask.output.left_deg])` | Fitted angle in degrees |
+| `servo_velocity([PwmServoTask.output.left_deg])` | Angular velocity in deg/s |
+| `servo_acceleration([PwmServoTask.output.left_deg])` | Angular acceleration in deg/s² |
+| `vqf_roll([gx],[gy],[gz],[ax],[ay],[az])` | Roll in degrees. Use `vqf_pitch` or `vqf_yaw` for the other axes |
+| `vqf_yaw([gx],[gy],[gz],[ax],[ay],[az],[mx],[my],[mz])` | Heading from the 9D quaternion |
+| `vqf_qw`, `vqf_qx`, `vqf_qy`, `vqf_qz` | Selected 6D or 9D quaternion components |
+| `vqf_bias_x`, `vqf_bias_y`, `vqf_bias_z`, `vqf_rest` | Gyro bias in rad/s or rest flag |
+
+Substitute the actual channel names for the short axis names. Inputs must be
+distinct raw measurements on one clock. Display shifts and scaling are ignored
+on input. Output curves can be transformed, nested in other expressions or
+compared with onboard estimates, e.g. `unwrap([heading])` after creating a
+curve called `heading`.
+
+- Servo accepts three optional numbers after the angle. For example,
+  `servo_angle([angle],60,12,100)` selects a 60 ms support gap, 12 ms smoothing
+  and 100 Hz output. Supply measured angles with deg or rad units.
+- VQF accepts gyro XYZ in dps or rad/s, acceleration XYZ in g or m/s² and
+  optional magnetic XYZ in µT, mT or T. Untagged captures without units need
+  sensor metadata before VQF can determine physical units.
+- Two optional trailing numbers set the match tolerance (ms) and minimum block
+  size (samples). Defaults are 2 ms and 32 points for 6D. For 9D the tolerance
+  applies to the nearest magnetic sample and defaults to 10 ms for 50 Hz
+  magnetometers. The IMU axes retain their 2 ms bound in 9D. A magnetic sample
+  may be reused. Unmatched samples split the solution into independent blocks.
+- Each clock session is matched separately. Each continuous block uses its
+  median sample interval. Gaps and clock resets restart the estimator. Large
+  jitter within a block may affect accuracy. Six-axis yaw lacks an absolute
+  reference. Magnetic disturbances can affect nine-axis heading.
+
+Both algorithms use future measurements. The first visible evaluation captures
+the input and computes in the background. Panning and zooming reuse the full
+solution. **Snapshot → Refresh offline curves** explicitly updates live results.
+**Snapshot → Export** writes all outputs of the chosen calculation with plot
+timestamps in ms, session and block identifiers. Regular raw CSV export stays
+unchanged. A new source or a cleared buffer invalidates pending results.
 
 ### Time and session semantics
 
 Monitor's internal milliseconds are converted to seconds. Aligned channels share one recording origin, recorded in metadata. If a v4 channel has unmapped clock sessions, its entire time axis uses native seconds and is labeled `native:<clock domain>`. It cannot be combined with an aligned or unrelated-domain channel. No per-channel zeroing is applied. Session changes split quality adjacency, trigger association, reference matching and temporal analysis. Unknown or misaligned clocks must be corrected before cross-source interpretation.
+
+## Fitted-servo driven dynamics rollout
+
+The **动力学递推** page chains the latest exp003 16D discrete next-step dynamics model to two offline measured-angle fits. Choose a model package (`model.npz`, `normalizer.json`, `model_config.json`), left and right measured servo angle channels, a start time/duration and initial state. The current sibling `NeuroFlap_Modeling/assets/models/dynamics_discrete/exp003_next_2s_quality/*/seed11` is prefilled when present; browse to any of the ten fixed-seed exp003 model packages to compare seeds. Model weights load as numeric arrays only (`allow_pickle=False`); model manifest hashes are verified when available. Unsupported architectures, time semantics, malformed weights and nonfinite model outputs are rejected.
+
+Derived, fit diagnostics and dynamics share recent fits for identical channels, samples, clock, units and settings. Dynamics uses the settings from 舵角拟合质量. Inputs are spline angle and analytic spline rate in radians/rad/s. The model consumes `[servo angles(2), servo rates(2), attitude rotation6d(6), body-frame velocity(3), body-frame angular rate(3)]`; predicts body-specific-force XYZ and body-angular-acceleration XYZ at the interval right endpoint; and holds that prediction over the preceding 10 ms. The 16D GRU advances from quaternion, body angular velocity, world linear velocity, and world position using RK4 with sixteen 0.625 ms substeps per 10 ms. It then consumes the predicted next body state and next measured servo input for the next GRU step. This matches the released exp003 `next` output timing and input ordering.
+
+Initial state controls are XYZ roll/pitch/yaw in degrees, body-frame velocity in m/s, body-frame angular rate in rad/s, and world-frame position in m. Quaternion integration uses a world-from-body quaternion and normalizes it at every RK4 substep. World Z points up and gravity is `[0,0,-9.80665] m/s²`. Body/world velocity, position, network specific force, angular acceleration, and world/body linear acceleration are available. `d(v_body)/dt` is also included and differs from physical body-frame acceleration by the rotating-frame term `-omega × v_body`; the two quantities must not be confused. Attitude Euler angles are display values only and can wrap at ±180°.
+
+GRU history matters: a user-supplied initial body state alone does not specify its 50 prior input frames. Until a measured state-history input is added, the page initializes hidden state by repeating the complete initial 16D input for 50 frames. This is explicitly marked **approximate**; initial/transient rollout behavior may differ from a physically warmed-up GRU. The page stops at the common left/right spline support boundary, never restarts across a gap and never extrapolates the servo fit. A requested longer duration is capped at that boundary.
+
+The three plotted state axes remain directly overlaid (network output blue; selected main-page curves yellow), rather than reducing the comparison to error metrics. **添加主页面曲线对比** uses a frozen snapshot of the main page's displayed curve values, including its phase/scale/offset transforms and derived expressions. The network input always remains the untransformed raw fitted servo curve. Select a field component and main curve; optional multiplier/offset convert display units. The Analysis source and curve snapshot share aligned recording seconds. Main-curve/source clock domain must match; unaligned native clock-domain curves are excluded. Session counters can differ across individual sources, so servo overlap is determined by aligned time, domain and each channel's independently segmented spline support.
+
+Export includes `dynamics.csv`, `dynamics.npz` (quaternions, state, network outputs, all derived quantities and source curve snapshots), `dynamics.json` (initial conditions, model identity/hashes, warmup policy, both servo fits, units, comparison bindings and limitations) and `dynamics_<field>_<axis>.png` for the currently shown plots. Model files are referenced by absolute path and hashes in the run; they are not copied or modified. Each export gets a new analysis directory.
+
+This is an open-loop rollout driven by measured actuator angle, not a command-to-servo prediction and not a closed-loop simulation. Errors accumulate without correction from measured body state; initial hidden-state approximation, model error and fitted derivatives can affect long rollouts. Compare waveforms over the selected dataset range before interpreting long-horizon differences.
+
+## Offline measured servo angle fitting
+
+Open **舵角拟合质量**, select the measured angle (automatically preferring `PwmServoTask.output.left_deg`), and click **检查拟合**. Select the right measured channel and rerun to inspect the other servo. This uses the main window's recording or a static snapshot of its live buffer, just like the other Analysis pages. Original measurements and source files are never modified. Only the latest selected servo result is retained in the window; export before running another channel if you want to keep both runs.
+
+Three plot tabs show **舵角 / 角速度 / 角加速度** in deg, deg/s and deg/s². The angle plot overlays original measurements (gray), rejected finite readings (red), the fitted spline (blue), and repaired support (yellow). Separate fitted blocks are drawn separately. A uniform 100 Hz grid is used for display and export, not for fitting. Matching timestamps on that grid are tagged as accepted measurements; other samples distinguish ordinary interpolation from repaired support. All plotted blue values remain fitted estimates, including those at original timestamps.
+
+The fitter is a self-contained copy of the reviewed modeling preprocessing recipe:
+
+- Source: `NeuroFlap_Modeling/workbench/preprocessing/_core/steps/servo_trajectory.py`.
+- Source SHA256: `5c9bafb7c7bda4210dd5f7a30a1d653d71b2aa15ec904ab6efd66ff8109f6d1c`.
+- The ordinary support gap is set to **60 ms**, matching the active modeling preprocessing configuration; smoothing time is **12 ms**, knots are spaced **10 ms**, Huber threshold is **2°**, angle range is **±90°**, and at least **6 accepted points** are required for a block. The native recipe's exceptional short-outlier bridge remains limited to **65 ms**, at most two rejected readings, with cadence and two-sided support checks.
+- Repeated timestamps agree within 0.001° or become conflicts. Range/nonfinite/conflict rejection, local return-spike detection and robust local trend review precede fitting. The fitted cubic B-spline uses a Huber data penalty and integrated jerk smoothing, with bounded angle coefficients. Derivatives are analytic spline derivatives.
+- Sessions, invalid clocks and clock reversals split fitting runs. Larger unsupported measurement gaps split spline blocks. Small missing-data/outlier intervals may be reconstructed within supported blocks and remain marked; no values are extrapolated outside a block.
+- Input units are inferred only from declared deg/rad units or the two known `PwmServoTask.output.*_deg` measurements. For unknown units, select deg or rad explicitly. The UI does not infer units from arbitrary waveform magnitudes.
+
+**单位与拟合设置** is collapsed by default. It exposes input units, support gap, smoothing time and display/export rate. The independent Python API is `derived.servo.fit_servo_angle(channel, ...)`; no modeling-project installation or absolute source path is required at runtime.
+
+**导出结果…** writes `servo_fit.csv` (time, session, run, block, angle, velocity, acceleration and sample kind), `servo_native.csv` (native measurements, duplicate/conflict/outlier flags and fitted derivatives), `servo_fit.json` (summary, complete recipe settings, support decisions and provenance), `servo_splines.npz` (numeric knots/coefficients plus `description_json`, loadable with `allow_pickle=False`), and three plot PNGs. The manifest records source identity, settings, code and output hashes. Each export creates a new run directory.
+
+This is an offline fit of the same measured signal, using future samples. Its reported RMSE is agreement with retained measurements, not an independent accuracy or neural-model score. It does not use servo commands or predict a command response. Smoothing and block boundaries affect derivatives, especially angular acceleration.
 
 ## Quality page
 
@@ -118,4 +193,10 @@ When using same-source Joint, these are fitted-reference residuals, not independ
 QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -q
 ```
 
-The existing full suite includes `tools/clean_ch3_segments.py`, which requires SciPy in the test environment. The new Analysis runtime and its own tests do not require it. Tests cover malformed/duplicate/session timestamps, task anchors/ordering, clock-domain rejection, gap-safe reference alignment, numerical moments/PSD, paired dataset validation, asynchronous UI, and immutable exports.
+The full suite and offline servo fitter require SciPy, included in requirements.txt. Tests cover malformed/duplicate/session timestamps, task anchors/ordering, clock-domain rejection, gap-safe reference alignment, numerical moments/PSD, paired dataset validation, asynchronous UI, and immutable exports.
+
+## Live source identity
+
+Live UDP base packets are accepted only from the IP and base port selected in the connection controls. Other senders cannot overwrite that endpoint or install task schemas. Auxiliary clock/diagnostic traffic uses its separately validated peer handler.
+
+When reconnecting from a live source or beginning a new live schema sync, the previous dynamic task catalogue is removed until the new schema arrives. Curve expressions and saved display transforms remain in the workspace; their unavailable raw dependencies are marked invalid. An imported replay remains visible and labeled as replay until live activation succeeds. Task names are supplied by the connected device schema; Monitor does not populate Madgwick, RLS or CPG tasks by default.

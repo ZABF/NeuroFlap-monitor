@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
 from offline_analysis.core import (
     Recording, Channel, load_recording, inspect_recording, task_intervals,
     align_residual, noise_features, load_paired_npz, paired_recording, export_analysis,
-    quality, residual_covariance, offline_vqf,
+    quality, residual_covariance,
 )
 from ui.theme import PLOT_BG_HEX
 
@@ -112,11 +112,13 @@ def _primary(button):
 
 
 class AnalysisWindow(QWidget):
-    """Independent three-page analysis UI, usable without a running receiver."""
+    """Read-only offline analysis UI, usable without a running receiver."""
     snapshotRequested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Window)
+        from derived.servo import ServoFits
+        self.fits = ServoFits()
         self.setWindowTitle('Analysis · 离线数据分析')
         self.resize(1280, 850)
         self.recordings=[]; self.quality_results=None; self.timing_result=None; self.noise_result=None
@@ -124,6 +126,8 @@ class AnalysisWindow(QWidget):
         self._busy=False; self._quality_channel_names=[]
         self._discard_job=False
         self._noise_dirty=False
+        self.servo_result=None
+        self._comparison_provider=None
         self._source_provider=None;self._source_state=None;self._source_key=None
         self._source_generation=0;self._snapshot_revision=None
         self._source_sync_pending=False;self._refresh_after_job=False
@@ -153,7 +157,9 @@ class AnalysisWindow(QWidget):
         self.source_label.setWordWrap(True);layout.addWidget(self.source_label)
         self.tabs=QTabWidget();layout.addWidget(self.tabs,1)
         self._build_quality();self._build_timing();self._build_noise()
-        self._build_vqf()
+        self._build_servo()
+        from ui.dynamics_analysis import DynamicsPage
+        self.dynamics_page=DynamicsPage(self);self.tabs.addTab(self.dynamics_page,'动力学递推')
         self._refresh_actions()
         self.status=QLabel('就绪');self.status.setWordWrap(True)
         self.progress=QProgressBar();self.progress.setRange(0,0);self.progress.hide()
@@ -163,9 +169,10 @@ class AnalysisWindow(QWidget):
         self.source_timer=QTimer(self);self.source_timer.setInterval(500)
         self.source_timer.timeout.connect(self._poll_source)
 
-    def follow_main_source(self,provider,state):
+    def follow_main_source(self,provider,state,curve_provider=None):
         """Main window owns the source. Embedded Analysis has no source picker."""
         self._source_provider=provider;self._source_state=state
+        self._comparison_provider=curve_provider
         for w in [self.load_button,self.snapshot_button,self.dataset_caption,self.dataset_box]:w.hide()
         self.main_source_title.show();self.refresh_source_button.show()
         self.layout().itemAt(0).layout().setStretchFactor(self.main_source_title,1)
@@ -229,7 +236,8 @@ class AnalysisWindow(QWidget):
         reuse=previous is not None and set(previous.channels)==set(recording.channels)
         saved=None
         if reuse:
-            saved=dict(trigger=self.trigger_box.currentText(),measured=self.measured_box.currentText(),
+            saved=dict(servo=self.servo_channel.currentText(),dynamics_left=self.dynamics_page.left.currentText(),
+                dynamics_right=self.dynamics_page.right.currentText(),trigger=self.trigger_box.currentText(),measured=self.measured_box.currentText(),
                 reference=self.reference_box.currentText(),bias=self.bias_box.currentText(),search=self.channel_search.text(),
                 tasks=[dict(checked=self.timing_bindings.cellWidget(row,0).isChecked(),
                     name=self.timing_bindings.item(row,1).text(),channel=self.timing_bindings.cellWidget(row,2).currentText(),
@@ -238,6 +246,8 @@ class AnalysisWindow(QWidget):
         self.recordings=[recording];self.dataset_box.blockSignals(True);self.dataset_box.clear();self.dataset_box.addItem(recording.label);self.dataset_box.setCurrentIndex(0);self.dataset_box.blockSignals(False)
         self._dataset_changed()
         if saved:
+            self.servo_channel.setCurrentText(saved['servo'])
+            self.dynamics_page.left.setCurrentText(saved['dynamics_left']);self.dynamics_page.right.setCurrentText(saved['dynamics_right'])
             self.trigger_box.setCurrentText(saved['trigger']);self.measured_box.setCurrentText(saved['measured'])
             self.reference_box.setCurrentText(saved['reference']);self.bias_box.setCurrentText(saved['bias'])
             self.channel_search.setText(saved['search']);self.timing_bindings.setRowCount(0)
@@ -268,13 +278,13 @@ class AnalysisWindow(QWidget):
     def _set_busy(self,busy):
         self._busy=busy;self.progress.setVisible(busy)
         self.cancel_button.setVisible(busy)
-        for w in [self.snapshot_button,self.open_button,self.pair_button,self.load_button,self.dataset_box,self.refresh_source_button,self.export_button,self.tabs,self.vqf_run]:w.setEnabled(not busy)
+        for w in [self.snapshot_button,self.open_button,self.pair_button,self.load_button,self.dataset_box,self.refresh_source_button,self.export_button,self.tabs]:w.setEnabled(not busy)
         if not busy:self._refresh_actions()
 
     def _refresh_actions(self):
         has_data=self.recording is not None
-        for button in [self.quality_button,self.timing_button,self.noise_button,self.vqf_run]:button.setEnabled(has_data)
-        self.export_button.setEnabled(has_data and any([self.quality_results,self.timing_result,self.noise_result]) and not self._busy)
+        for button in [self.quality_button,self.timing_button,self.noise_button,self.servo_run,self.dynamics_page.run_button]:button.setEnabled(has_data and not self._busy)
+        self.export_button.setEnabled(has_data and any([self.quality_results,self.timing_result,self.noise_result,self.servo_result,self.dynamics_page.result]) and not self._busy)
 
     def _run(self,function,success,label):
         if self._busy:return
@@ -319,6 +329,7 @@ class AnalysisWindow(QWidget):
 
     def shutdown(self):
         self.source_timer.stop()
+        if hasattr(self,'dynamics_page'):self.dynamics_page.shutdown()
         if self._thread is not None:
             self._thread.quit();self._thread.wait()
 
@@ -358,6 +369,11 @@ class AnalysisWindow(QWidget):
         recording=self.recording
         self.quality_results=None;self.timing_result=None;self.noise_result=None;self.comparison_result=None;self.run_config={}
         self._noise_dirty=False
+        self.servo_result=None
+        self.dynamics_page.reset(recording)
+        self.servo_channel.clear()
+        for plot in self.servo_plots:plot.clear()
+        self.servo_summary.setText('选择实测舵角通道，运行离线拟合。')
         if recording is None:
             for box in [self.trigger_box,self.measured_box,self.reference_box,self.bias_box]:box.clear()
             self._quality_channel_names=[];self.quality_table.setRowCount(0);self.issue_table.setRowCount(0);self.timing_bindings.setRowCount(0);self.stats_table.setRowCount(0)
@@ -370,7 +386,9 @@ class AnalysisWindow(QWidget):
         self.source_label.setText(f'{len(recording.channels)} 个通道 · '+('传感器与 Joint 参考已配对' if recording.metadata.get('pair_id') else '原始录制数据'))
         self.source_label.setToolTip((recording.source or 'Monitor静态快照')+'\n'+json.dumps(recording.metadata,ensure_ascii=False,indent=2,default=str))
         names=sorted(recording.channels)
-        if hasattr(self,'vqf_gyro'):self._populate_vqf_boxes(names)
+        self.servo_channel.addItems(names)
+        for name in ['PwmServoTask.output.left_deg','PwmServoTask.output.right_deg']:
+            if name in names:self.servo_channel.setCurrentText(name);break
         self.trigger_box.clear();self.trigger_box.addItems(names)
         self.measured_box.clear();self.measured_box.addItems(names)
         for box in [self.reference_box,self.bias_box]:box.clear();box.addItem('（不使用）');box.addItems(names)
@@ -378,8 +396,6 @@ class AnalysisWindow(QWidget):
         self.quality_table.setRowCount(0);self.issue_table.setRowCount(0)
         self.quality_plot.clear();self.interval_plot.clear();self.timing_plot.clear()
         for plot in self.noise_plots:plot.clear()
-        if hasattr(self,'vqf_plot'):
-            self.vqf_plot.clear();self.vqf_bias_plot.clear();self.vqf_summary.setText('选择IMU三轴通道并运行离线VQF。')
         self.quality_plot.setTitle('检查数据后，在左侧选择一个通道')
         self.timing_plot.setTitle('选择触发参考，点击“显示时间线”')
         self.stats_table.setRowCount(0);self.timing_bindings.setRowCount(0)
@@ -389,7 +405,6 @@ class AnalysisWindow(QWidget):
         self.timing_config.button.setText('任务与时间设置')
         for value in self.metric_values.values():value.setText('—')
         self.noise_context.setText('选择测量值和参考值，然后点击“分析误差”。')
-        self.vqf_result=None
         self.covariance_label.setText('同组各轴将在相同时刻配对。')
         for name in names:
             c=recording.channels[name]
@@ -729,54 +744,66 @@ class AnalysisWindow(QWidget):
         for key,field in self.model_fields.items():
             field.setVisible(index>0 and (key in ['mean','sigma'] or (key=='rho' and index==3) or (key=='df' and index==2)))
 
-    def _build_vqf(self):
+    def _build_servo(self):
         page=QWidget();layout=QVBoxLayout(page)
-        layout.addWidget(_hint('离线双向 VQF 会使用未来样本。它适合做姿态参考和对照，不能当作实时机载估计。'))
-        self.vqf_settings=_Fold('IMU通道与参数')
-        form=QFormLayout();self.vqf_gyro=[_combo() for _ in range(3)];self.vqf_acc=[_combo() for _ in range(3)];self.vqf_mag=[_combo() for _ in range(3)]
-        for axis,box in zip('xyz',self.vqf_gyro):form.addRow('陀螺 '+axis,box)
-        for axis,box in zip('xyz',self.vqf_acc):form.addRow('加速度计 '+axis,box)
-        self.vqf_use_mag=QCheckBox('使用磁力计（9D）');form.addRow('',self.vqf_use_mag)
-        for axis,box in zip('xyz',self.vqf_mag):form.addRow('磁力计 '+axis,box);box.setEnabled(False)
-        self.vqf_use_mag.toggled.connect(lambda checked:[box.setEnabled(checked) for box in self.vqf_mag])
-        self.vqf_gap=_spin(.002,.000001,10);self.vqf_min_samples=QSpinBox();self.vqf_min_samples.setRange(8,100000);self.vqf_min_samples.setValue(32)
-        form.addRow('通道最大匹配间隔（秒）',self.vqf_gap);form.addRow('最短连续块（点）',self.vqf_min_samples)
-        self.vqf_settings.content.addLayout(form);layout.addWidget(self.vqf_settings)
-        row=QHBoxLayout();self.vqf_run=QPushButton('运行双向 VQF');_primary(self.vqf_run);self.vqf_run.clicked.connect(self.run_vqf);row.addWidget(self.vqf_run);row.addStretch();layout.addLayout(row)
-        self.vqf_summary=_hint('选择IMU三轴通道并运行离线VQF。');layout.addWidget(self.vqf_summary)
-        plots=QTabWidget();self.vqf_plot=_plot('录制时间','s');self.vqf_bias_plot=_plot('录制时间','s')
-        self.vqf_plot.addLegend();self.vqf_bias_plot.addLegend();plots.addTab(self.vqf_plot,'姿态 XYZ');plots.addTab(self.vqf_bias_plot,'陀螺零偏');layout.addWidget(plots,1)
-        self.tabs.addTab(page,'离线 VQF')
+        layout.addWidget(_hint('检查 Derived 舵角样条的残差、剔除点和支持区间。主图叠加角度、角速度或角加速度请用 Derived… 。'))
+        row=QHBoxLayout();row.addWidget(QLabel('实测舵角'));self.servo_channel=_combo();self.servo_channel.setMaximumWidth(16777215)
+        row.addWidget(self.servo_channel,1)
+        self.servo_run=QPushButton('检查拟合');_primary(self.servo_run);self.servo_run.clicked.connect(self.run_servo)
+        row.addWidget(self.servo_run);layout.addLayout(row)
+        settings=_Fold('单位与拟合设置');form=QFormLayout()
+        self.servo_unit=_combo(['自动（通道单位）','deg','rad'])
+        self.servo_gap=_spin(.06,.001,.065);self.servo_smoothing=_spin(.012,.001,.1)
+        self.servo_rate=_spin(100,1,1000,1)
+        for label,widget in [('输入单位',self.servo_unit),('普通支持缺口（秒）',self.servo_gap),
+                ('平滑时间（秒）',self.servo_smoothing),('显示 / 导出采样率（Hz）',self.servo_rate)]:form.addRow(label,widget)
+        settings.content.addLayout(form)
+        settings.content.addWidget(_hint('默认沿用数据预处理参数：60 ms 支持缺口、12 ms 平滑；拟合在原始时间戳上进行。输出采样率只影响显示与导出。'))
+        layout.addWidget(settings)
+        self.servo_summary=_hint('选择实测舵角通道，运行离线拟合。');layout.addWidget(self.servo_summary)
+        tabs=QTabWidget();self.servo_plots=[]
+        for title,unit in [('舵角','deg'),('角速度','deg/s'),('角加速度','deg/s²')]:
+            plot=_plot('录制时间','s');plot.setLabel('left',title,units=unit);plot.addLegend()
+            self.servo_plots.append(plot);tabs.addTab(plot,title)
+        layout.addWidget(tabs,1);self.tabs.addTab(page,'舵角拟合质量')
 
-    def _populate_vqf_boxes(self,names):
-        groups=[self.vqf_gyro,self.vqf_acc,self.vqf_mag]
-        for group in groups:
-            for box in group:box.blockSignals(True);box.clear();box.addItems(names);box.blockSignals(False)
-        def choose(group,needles):
-            for box,axis in zip(group,'xyz'):
-                choices=[n for n in names if any(q in n.lower() for q in needles) and n.lower().endswith('_'+axis)]
-                choices.sort(key=lambda n:(0 if 'sensortask.output' in n.lower() else 1,0 if '.output.' in n.lower() else 1,n))
-                if choices:box.setCurrentText(choices[0])
-        choose(self.vqf_gyro,['gyro']);choose(self.vqf_acc,['acc']);choose(self.vqf_mag,['mag'])
-
-    def run_vqf(self):
+    def run_servo(self):
         if not self._prepare_source():return
-        if self.recording is None:return
-        gyro=[box.currentText() for box in self.vqf_gyro];acc=[box.currentText() for box in self.vqf_acc]
-        if not all(name in self.recording.channels for name in gyro+acc):
-            self._failed('请选择完整的陀螺仪和加速度计三轴通道。');return
-        mag=[box.currentText() for box in self.vqf_mag] if self.vqf_use_mag.isChecked() else None
-        if mag and not all(name in self.recording.channels for name in mag):self._failed('请选择完整的磁力计三轴通道。');return
-        config=dict(gyro=gyro,acc=acc,mag=mag,max_match_gap_s=self.vqf_gap.value(),min_block_samples=self.vqf_min_samples.value())
-        self.run_config['vqf']=config
-        self._run(lambda:offline_vqf(self.recording,gyro,acc,mag,max_match_gap_s=config['max_match_gap_s'],min_block_samples=config['min_block_samples']),self._vqf_ready,'运行离线双向 VQF（使用未来样本）…')
+        recording=self.recording;name=self.servo_channel.currentText()
+        if recording is None or name not in recording.channels:return
+        config=dict(input_unit=['auto','deg','rad'][self.servo_unit.currentIndex()],
+            maximum_support_gap_s=self.servo_gap.value(),smoothing_time_s=self.servo_smoothing.value(),
+            sample_rate_hz=self.servo_rate.value())
+        channel=recording.channels[name]
+        fits = self.fits
+        self._run(lambda:fits.get(channel,**config),self._servo_ready,'检测异常测量并拟合连续舵角…')
 
-    def _vqf_ready(self,result):
-        self.vqf_result=result;self.vqf_plot.clear();self.vqf_bias_plot.clear()
-        t=result['time_s'];e=np.rad2deg(result['euler_xyz']);b=result['bias']
-        for i,axis in enumerate('rpy'):self.vqf_plot.plot(t,e[:,i],pen=pg.intColor(i,3),name=axis+' (deg)')
-        for i,axis in enumerate('xyz'):self.vqf_bias_plot.plot(t,b[:,i],pen=pg.intColor(i,3),name=axis+' (rad/s)')
-        self.vqf_summary.setText(f"完成：{result['sample_count']:,} 点，{len(result['blocks'])} 个连续块，采样间隔 {result['Ts']*1000:.4g} ms；{'9D含磁力计' if result['magnetometer_used'] else '6D不含磁力计'}。已应用单位倍率 gyro×{result['gyro_scale']:.5g}、acc×{result['acc_scale']:.5g}。这是双向离线结果。")
+    def _servo_ready(self,result):
+        self.servo_result=result
+        for plot in self.servo_plots:plot.clear()
+        raw_t=[];raw_y=[];bad_t=[];bad_y=[]
+        for native in result['native']:
+            raw_t.extend(native['time']);raw_y.extend(native['raw'])
+            rejected=native['rejected'] & np.isfinite(native['raw'])
+            bad_t.extend(native['time'][rejected]);bad_y.extend(native['raw'][rejected])
+        self.servo_plots[0].plot(raw_t,raw_y,pen=None,symbol='o',symbolSize=3,
+            symbolBrush='#8995a4',symbolPen=None,name='原始测量')
+        self.servo_plots[0].plot(bad_t,bad_y,pen=None,symbol='x',symbolSize=9,
+            symbolPen='#f87171',name='剔除点')
+        for block in range(len(result['blocks'])):
+            mask=result['block']==block
+            for plot,key in zip(self.servo_plots,['angle_deg','velocity_deg_s','acceleration_deg_s2']):
+                plot.plot(result['time_s'][mask],result[key][mask],pen=pg.mkPen('#60a5fa',width=2),
+                    name='连续拟合' if block==0 else None)
+        repaired=result['sample_kind']==2
+        self.servo_plots[0].plot(result['time_s'][repaired],result['angle_deg'][repaired],pen=None,
+            symbol='o',symbolSize=4,symbolBrush='#fbbf24',symbolPen=None,name='重建支持区')
+        s=result['summary']
+        self.servo_summary.setText(f"{result['channel']}：{s['native_points']:,} 个原始时间点，剔除 {s['rejected_points']:,} 点；"
+            f"{s['blocks']} 个连续块，覆盖 {s['supported_duration_s']:.2f} s；保留测量拟合 RMSE {s['fit_rmse_deg']:.3f}°。灰：测量；红：剔除；蓝：拟合；黄：重建。")
+        self.servo_summary.setToolTip('使用未来测量的离线拟合；RMSE只表示对保留测量的贴合度。缺口外不外推。角速度与角加速度由样条解析求导，块边界附近需谨慎解释。')
+        self.status.setText('舵角拟合完成，可切换角速度 / 角加速度查看，或导出曲线与样条。')
+        self._refresh_actions()
 
     def _noise_view_changed(self,*_):
         messages=[
@@ -963,11 +990,13 @@ class AnalysisWindow(QWidget):
     def export(self):
         recording=self.recording
         if recording is None:return
-        if not any([self.quality_results,self.timing_result,self.noise_result]):
+        if not any([self.quality_results,self.timing_result,self.noise_result,self.servo_result,self.dynamics_page.result]):
             self._failed('请先运行至少一项分析。');return
         parent=QFileDialog.getExistingDirectory(self,'选择分析结果父目录，每次创建新的analysis目录')
         if not parent:return
         quality=self.quality_results;timing=self.timing_result;noise=self.noise_result;config=dict(self.run_config);comparison=self.comparison_result
+        servo=self.servo_result
+        dynamics=self.dynamics_page.result
         def done(path):
             # Save visible plots next to numerical output, then refresh file hashes.
             import pyqtgraph.exporters
@@ -975,11 +1004,14 @@ class AnalysisWindow(QWidget):
             if quality:plots.extend([('quality_waveform',self.quality_plot),('quality_intervals',self.interval_plot)])
             if timing:plots.append(('task_timeline',self.timing_plot))
             if noise:plots.extend(zip(['measurement_reference','residual','distribution','qq','acf','psd'],self.noise_plots))
+            if servo:plots.extend(zip(['servo_angle','servo_velocity','servo_acceleration'],self.servo_plots))
+            if dynamics:plots.extend((f'dynamics_{self.dynamics_page.group.currentData()}_{i}',plot) for i,plot in enumerate(self.dynamics_page.plots) if not plot.isHidden())
             for name,plot in plots:
                 exporter=pg.exporters.ImageExporter(plot.plotItem);exporter.parameters()['width']=1400;exporter.export(str(path/(name+'.png')))
             from offline_analysis.core import digest
-            manifest_path=path/'manifest.json';manifest=json.loads(manifest_path.read_text());manifest['files_sha256']={p.name:digest(p) for p in path.iterdir() if p.is_file() and p.name!='manifest.json'}
+            manifest_path=path/'manifest.json';manifest=json.loads(manifest_path.read_text());manifest['files_sha256']={str(p.relative_to(path)):digest(p) for p in path.rglob('*') if p.is_file() and p!=path/'manifest.json'}
             manifest['rendered_quality_channel']=self.quality_table.item(self.quality_table.currentRow(),0).text() if quality and self.quality_table.currentRow()>=0 else None
+            if dynamics:manifest['rendered_dynamics_group']=self.dynamics_page.group.currentData()
             manifest_path.write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
             self.status.setText('已导出：'+str(path))
-        self._run(lambda:export_analysis(parent,recording,quality,timing,noise,config,comparison),done,'导出本次分析与来源记录…')
+        self._run(lambda:export_analysis(parent,recording,quality,timing,noise,config,comparison,servo=servo,dynamics=dynamics),done,'导出本次分析与来源记录…')

@@ -1,7 +1,8 @@
 import unittest
 import numpy as np
 
-from offline_analysis.core import Channel, Recording, offline_vqf
+from offline_analysis.core import Channel, Recording
+from derived.vqf import offline_vqf
 
 
 class OfflineVQFTest(unittest.TestCase):
@@ -43,5 +44,39 @@ class OfflineVQFTest(unittest.TestCase):
         out=offline_vqf(r,['gyro_x','gyro_y','gyro_z'],['acc_x','acc_y','acc_z'])
         self.assertAlmostEqual(out['gyro_scale'],np.pi/180);self.assertAlmostEqual(out['acc_scale'],9.80665)
 
+
+    def test_reset_session_clock_and_variable_rates(self):
+        rec = self.recording(400)
+        for c in rec.channels.values():
+            c.sessions[200:] = 2
+            c.time[200:] = .005 * np.arange(200)
+        r = offline_vqf(rec, ['gyro_x','gyro_y','gyro_z'], ['acc_x','acc_y','acc_z'])
+        np.testing.assert_equal(r['session'], np.repeat([1, 2], 200))
+        np.testing.assert_allclose(r['block_periods_s'], [.01, .005])
+
+    def test_different_clock_domains_and_axis_units_rejected(self):
+        rec = self.recording()
+        g, a = ['gyro_x','gyro_y','gyro_z'], ['acc_x','acc_y','acc_z']
+        rec.channels['acc_x'].domain = 'native:other'
+        with self.assertRaisesRegex(ValueError, 'clock domains'):
+            offline_vqf(rec, g, a)
+        rec.channels['acc_x'].domain = 'recording'
+        rec.channels['gyro_z'].unit = 'us'
+        with self.assertRaisesRegex(ValueError, 'units'):
+            offline_vqf(rec, g, a)
+        with self.assertRaisesRegex(ValueError, 'distinct'):
+            offline_vqf(rec, ['gyro_x']*3, a)
+
+    def test_missing_mag_splits_only_affected_block(self):
+        rec = self.recording()
+        for axis, value in zip('xyz', [1., 0., 0.]):
+            name = 'mag_' + axis
+            rec.channels[name] = Channel(name, rec.channels['gyro_x'].time, np.full(200, value), unit='uT')
+        rec.channels['mag_y'].values[90] = np.nan
+        r = offline_vqf(rec, ['gyro_x','gyro_y','gyro_z'], ['acc_x','acc_y','acc_z'],
+                        ['mag_x','mag_y','mag_z'])
+        self.assertEqual(r['sample_count'], 199)
+        self.assertEqual(len(r['blocks']), 2)
+        self.assertAlmostEqual(np.degrees(r['euler_xyz'][-1,2]), 90.)
 
 if __name__=='__main__':unittest.main()

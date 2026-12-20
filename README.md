@@ -69,11 +69,22 @@ are recalculated when dependencies change. Use `d(unwrap([yaw]))` for angular
 velocity without spikes at the wrap boundary. Original samples and CSV exports
 retain the source angle.
 
+## Offline curves in Derived
+
+Use **Derived… → Offline** to insert a 6D or 9D VQF expression or fit a measured
+servo angle. Check the inserted channel names before accepting. For example,
+`servo_velocity([PwmServoTask.output.left_deg])` plots fitted angular velocity.
+Wrap an offline function in `unwrap()` or compare it with other curves as usual.
+These functions use future samples from a fixed recording or live snapshot.
+**Snapshot** refreshes live results and exports the computed columns separately.
+See the [function reference](docs/Offline_Analysis.md#derived-functions).
+
 ## Offline Analysis
 
 Click **Analysis…** to inspect capture quality, browse trigger-relative task
 execution intervals, and compare sensor/reference residual distributions, ACF,
-PSD and configurable Gaussian/Student-t/AR(1) noise baselines. Analysis follows
+PSD and configurable Gaussian/Student-t/AR(1) noise baselines. Inspect servo
+fit quality or compare a model rollout with displayed curves. Analysis follows
 the main window's selected recording or live buffer automatically. Each run
 takes the latest buffer snapshot; switching/clearing the source invalidates
 old results. There is no separate data selector in the embedded Analysis UI.
