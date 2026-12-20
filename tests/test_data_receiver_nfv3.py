@@ -188,6 +188,25 @@ class DataReceiverNFv3DecodeTest(unittest.TestCase):
         self.assertEqual(first_nonce, 0x11111111)
         self.assertEqual(self.receiver.nf_client_nonce, 0x22222222)
 
+    def test_foreign_udp_cannot_redirect_target_install_schema_or_ingest_data(self):
+        self._install_schema()
+        self.receiver.nf_want_connected=True
+        original=(self.receiver.udp_target_ip,self.receiver.udp_target_port)
+        pong=struct.pack(self.parser.CTRL_HEADER_FMT,self.parser.MAGIC,3,self.parser.TYPE_LINK_PONG)
+        for peer in [('10.88.2.99',19001),('127.0.0.1',28080)]:
+            with patch.object(self.parser,'parse_packet') as parse:
+                self.receiver._process_udp_packet(pong,1.,{'remote_addr':peer})
+                parse.assert_not_called()
+            self.assertEqual((self.receiver.udp_target_ip,self.receiver.udp_target_port),original)
+        self.assertEqual(self.model.records,[])
+        self.assertEqual(self.receiver.nf_schema_generation,1)
+
+    def test_matching_udp_endpoint_still_handles_pong(self):
+        self.receiver.nf_last_pong_ms=0
+        pong=struct.pack(self.parser.CTRL_HEADER_FMT,self.parser.MAGIC,3,self.parser.TYPE_LINK_PONG)
+        self.receiver._process_udp_packet(pong,1.,{'remote_addr':('127.0.0.1',19001)})
+        self.assertGreater(self.receiver.nf_last_pong_ms,0)
+
     def test_stale_session_accept_is_ignored_during_reconnect(self):
         self.receiver.nf_want_connected = True
         self.receiver.nf_connecting = True
@@ -813,7 +832,9 @@ class DataReceiverSessionLifecycleTest(unittest.TestCase):
             r.nf_client_nonce, 123, self.codec.FEATURE_CLOCK_SYNC,
             19002, 19003, 6000,
         )
-        r._process_udp_packet(packet, 1.0, {"remote_addr": self.peer})
+        # SessionAccept arrives on the selected base port, not the aux port
+        # advertised inside its payload.
+        r._process_udp_packet(packet, 1.0, {"remote_addr": ("127.0.0.1",19001)})
 
     def test_legacy_ack_requires_a_sent_legacy_request(self):
         r = self.receiver

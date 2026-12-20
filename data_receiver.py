@@ -1160,6 +1160,8 @@ class DataReceiver:
             )
             return
         self._clear_nfv3_schema_()
+        if hasattr(self.main_window, 'begin_live_schema_sync'):
+            self.main_window.begin_live_schema_sync()
         self.nf_last_packet_seq = None
         self.nf_schema_retry_active = True
         self.nf_next_schema_retry_ms = 0.0
@@ -2792,8 +2794,13 @@ class DataReceiver:
     def _process_udp_packet(self, data, unix_ts, meta):
         remote_addr = meta.get("remote_addr")
         if remote_addr:
-            self.udp_target_ip = remote_addr[0]
-            self.udp_target_port = remote_addr[1]
+            # The user-selected base endpoint owns schema and data. A stray or
+            # delayed packet must never redirect subsequent requests or install
+            # another device's task catalogue. Aux traffic has its own handler.
+            if self.udp_target_ip and str(remote_addr[0]) != str(self.udp_target_ip):
+                return
+            if self.udp_target_port and int(remote_addr[1]) != int(self.udp_target_port):
+                return
 
         wire_version = data[2] if len(data) >= 3 else 0
         if wire_version == self.nf_v4_codec.VERSION:
