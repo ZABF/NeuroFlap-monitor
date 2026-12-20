@@ -73,6 +73,7 @@ retain the source angle.
 
 Dataflow export protocol reference:
 
+- [NFB1 buffer preview and snapshots](docs/NFB1.md)
 - [`docs/NFv4_Dataflow_Export_Protocol.md`](docs/NFv4_Dataflow_Export_Protocol.md)
 - [`docs/NFv3_Dataflow_Export_Protocol.md`](docs/NFv3_Dataflow_Export_Protocol.md)
 

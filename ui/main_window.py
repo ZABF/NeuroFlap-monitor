@@ -496,6 +496,9 @@ class PlotWindow(QWidget):
         nfv3_ctrl_layout.addWidget(self.nf_port_input)
         nfv3_ctrl_layout.addWidget(self.nf_connect_btn)
         nfv3_ctrl_layout.addWidget(self.nf_disconnect_btn)
+        self.buffer_btn = QPushButton("Buffers…")
+        self.buffer_btn.clicked.connect(self.open_buffer_viewer)
+        nfv3_ctrl_layout.addWidget(self.buffer_btn)
         nfv3_ctrl_layout.addWidget(self.nf_status_label)
         nfv3_ctrl_layout.addStretch()
         self.reset_section_layout_btn = QPushButton("Reset layout")
@@ -4223,6 +4226,17 @@ class PlotWindow(QWidget):
         self._relayout_dataflow_export_sections()
         for section in self.dataflow_export_section_order:
             self._relayout_dataflow_export_section_items(section)
+
+    def open_buffer_viewer(self):
+        from ui.buffer_viewer import BufferViewer
+        host = self.nf_ip_input.text().strip()
+        if not host:
+            self.nf_ip_input.setFocus()
+            return
+        viewer = BufferViewer(host, self)
+        self.buffer_btn.setEnabled(False)
+        viewer.finished.connect(lambda _: self.buffer_btn.setEnabled(True))
+        viewer.show()
 
     def closeEvent(self, event):
         if self.flight_visualization_window:
