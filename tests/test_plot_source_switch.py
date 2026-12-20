@@ -156,8 +156,105 @@ class PlotSourceSwitchTest(unittest.TestCase):
     def test_window_title_tracks_monitor_release(self):
         self.assertEqual(self.window.windowTitle(), "Monitor v3.5.1")
 
+    def _wait_analysis(self):
+        import time
+        deadline=time.monotonic()+10
+        while self.window.analysis_window._busy and time.monotonic()<deadline:
+            self.app.processEvents();time.sleep(.01)
+        self.assertFalse(self.window.analysis_window._busy)
+        self.app.processEvents()
+
+    def test_analysis_opens_on_current_replay_without_reopening_file(self):
+        # A source loaded in memory remains the source even if no file exists.
+        self.window._load_imported_series('/missing/current.csv',_series('Task.output.a',[1.,2.,3.]))
+        self.window.open_analysis();analysis=self.window.analysis_window
+        self.assertTrue(analysis.dataset_box.isHidden())
+        self.assertTrue(analysis.load_button.isHidden())
+        self.assertIn('current.csv',analysis.main_source_title.text())
+        self.assertEqual(analysis.recording.channels['Task.output.a'].values.tolist(),[1.,2.,3.])
+        analysis.run_quality();self._wait_analysis()
+        self.assertEqual(analysis.quality_results['Task.output.a']['summary']['samples'],3)
+
+    def test_analysis_follows_replay_switch_and_main_clear(self):
+        self.window._load_imported_series('/missing/first.csv',_series('A',[1.,2.]))
+        self.window.open_analysis();analysis=self.window.analysis_window
+        analysis.run_quality();self._wait_analysis()
+        self.window._load_imported_series('/missing/second.csv',_series('B',[4.,5.,6.]))
+        self.app.processEvents();analysis._poll_source()
+        self.assertIsNone(analysis.quality_results)
+        self.assertEqual(set(analysis.recording.channels),{'B'})
+        self.assertIn('second.csv',analysis.main_source_title.text())
+        self.window.clear_data();analysis._poll_source()
+        self.assertIsNone(analysis.recording)
+        self.assertFalse(analysis.quality_button.isEnabled())
+
+    def test_analysis_live_refresh_and_each_run_take_current_buffer(self):
+        self.window._set_active_data_source(__import__('ui.curve_state',fromlist=['ActiveDataSource']).ActiveDataSource.live('127.0.0.1',28080))
+        self.window.data_model.add_series(var='A',src='live:A',timestamps=[1000.,1010.],values=[1.,2.])
+        self.window.open_analysis();analysis=self.window.analysis_window
+        analysis.run_quality();self._wait_analysis()
+        self.assertEqual(analysis.quality_results['A']['summary']['samples'],2)
+        self.window.data_model.add_series(var='A',src='live:A',timestamps=[1000.,1010.,1020.],values=[1.,2.,3.])
+        analysis._poll_source()
+        self.assertIn('新数据',analysis.source_label.text())
+        analysis.run_quality();self._wait_analysis()
+        self.assertEqual(analysis.quality_results['A']['summary']['samples'],3)
+        self.assertIn('实时数据',analysis.main_source_title.text())
+
+    def test_analysis_invalid_import_rows_retained_without_affecting_plot(self):
+        from monitor_csv import plottable_series
+        original=_series('A',[1.,float('nan'),3.])
+        plotted=plottable_series(original)
+        self.window._load_imported_series('/missing/invalid.csv',plotted,analysis_series=original)
+        self.assertEqual(len(self.window.data_model.get_raw_series('A')[2]),2)
+        self.window.open_analysis();analysis=self.window.analysis_window
+        self.assertEqual(len(analysis.recording.channels['A'].values),3)
+        analysis.run_quality();self._wait_analysis()
+        self.assertEqual(analysis.quality_results['A']['summary']['invalid_value'],1)
+
+    def test_analysis_original_import_is_retained_after_file_changes(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            path=os.path.join(directory,'recording.csv')
+            with open(path,'w') as f:
+                f.write('#NFMonitorCSV,3\n#meta,time_unit,us\nA_time_us,A_value\n0,1\n10000,nan\n20000,3\n')
+            with patch('ui.main_window.QFileDialog.getOpenFileName',return_value=(path,'')),patch('ui.main_window.QMessageBox.information'):
+                self.window.import_csv()
+            with open(path,'w') as f:f.write('different file contents')
+            self.window.open_analysis();analysis=self.window.analysis_window
+            self.assertEqual(analysis.recording.channels['A'].values[0],1.)
+            self.assertTrue(math.isnan(analysis.recording.channels['A'].values[1]))
+
+    def test_analysis_replay_to_live_does_not_restore_old_cached_capture(self):
+        from ui.curve_state import ActiveDataSource
+        self.window._load_imported_series('/missing/old.csv',_series('Old',[1.,2.]))
+        self.window.open_analysis();analysis=self.window.analysis_window
+        self.window.data_model.clear()
+        self.window._set_active_data_source(ActiveDataSource.live('127.0.0.1',28080))
+        self.window.data_model.add_series(var='New',src='live:New',timestamps=[5000.,5010.],values=[9.,10.])
+        analysis._poll_source()
+        self.assertEqual(set(analysis.recording.channels),{'New'})
+        self.assertIsNone(self.window._analysis_imported_series)
+
     def test_window_minimum_width_fits_wide_desktop_viewport(self):
         self.assertLessEqual(self.window.minimumSizeHint().width(), 1600)
+
+    def test_analysis_dynamics_comparisons_include_transformed_main_expressions(self):
+        from ui.curve_expression import CurveExpressionParser
+        series=_series('A',[1.,2.,3.])
+        self.window._load_imported_series('/missing/fit.csv',series)
+        self.window.create_derived_curve('calc','[A] * 2',CurveExpressionParser('[A] * 2').parse())
+        self.window.curve_transforms['A']={'phase_ms':10.,'scale':3.,'offset':5.}
+        self.window._invalidate_curve_render_state()
+        recording=self.window._analysis_recording()
+        references=self.window._analysis_comparison_curves(recording)
+        self.assertEqual(recording.channels['A'].values.tolist(),[1.,2.,3.])
+        self.assertEqual(references['A'].values.tolist(),[8.,11.,14.])
+        self.assertAlmostEqual(references['A'].time[0]-recording.channels['A'].time[0],.01)
+        self.assertEqual(references['calc'].values.tolist(),[16.,22.,28.])
+        self.assertEqual(references['calc'].metadata['expression'],'[A] * 2')
+        self.window.open_analysis()
+        self.assertIn('calc',self.window.analysis_window.dynamics_page.references)
 
     def test_auto_x_off_refreshes_new_source_revisions(self):
         self.window.plot_state = self.window.plot_state.RUNNING
@@ -519,6 +616,52 @@ class PlotSourceSwitchTest(unittest.TestCase):
                 self.assertEqual(self.window.replay_unmapped_sample_count, 2)
                 self.assertTrue(all(math.isfinite(value) for value in self.window.plot_widget.viewRange()[0]))
 
+    def test_device_relative_replay_preserves_raw_source_on_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "legacy.csv")
+            samples = {
+                "name": "a", "clock_domain": "neuroflap",
+                "raw_timestamps": [100.0, 110.0], "sessions": [7, 7],
+                "values": [8.0, 9.0],
+            }
+            write_monitor_csv(path, [samples])
+            document = read_monitor_csv(path)
+            self.assertTrue(self.window._load_imported_series(
+                path, document.series, document.metadata, document.clock_models,
+            ))
+            self.assertIn("Device-relative time", self.window.active_source_label.text())
+            self.assertEqual(self.window.timeline.state, TimelineState.PAUSED)
+            self.assertEqual(self.window.data_model.get_time_bounds(), (100.0, 110.0))
+            self.assertEqual(self.window.data_model.get_series("a"), ([100.0, 110.0], [8.0, 9.0]))
+            channel = self.window._analysis_recording().channels["a"]
+            self.assertEqual(channel.domain, "native:neuroflap")
+            self.assertEqual(channel.time.tolist(), [0.1, 0.11])
+
+            output = os.path.join(directory, "reexport.csv")
+            self.window._write_monitor_csv(output)
+            saved = read_monitor_csv(output).series["a"]
+            for field in ("clock_domain", "raw_timestamps", "sessions", "values"):
+                self.assertEqual(saved[field], samples[field])
+            self.assertEqual(saved["unmapped_sessions"], (7,))
+
+    def test_device_relative_replay_requires_one_clock_and_one_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "legacy.csv")
+            samples = {
+                "name": "a", "clock_domain": "neuroflap",
+                "raw_timestamps": [100.0, 110.0], "sessions": [7, 7],
+                "values": [8.0, 9.0],
+            }
+            for second in ({"sessions": [8, 8]}, {"clock_domain": "ft"}):
+                with self.subTest(second=second):
+                    write_monitor_csv(path, [samples, {**samples, **second, "name": "b"}])
+                    document = read_monitor_csv(path)
+                    self.assertFalse(self.window._load_imported_series(
+                        path, document.series, document.metadata, document.clock_models,
+                    ))
+                    self.assertEqual(self.window.timeline.state, TimelineState.EMPTY)
+                    self.assertEqual(self.window.replay_unmapped_sample_count, 4)
+
     def test_live_pause_keeps_receiving_bounds_without_moving_playhead(self):
         self.window.timeline.begin_live()
         self.window.data_model.add_series(
@@ -626,6 +769,28 @@ class PlotSourceSwitchTest(unittest.TestCase):
             self.window.activate_live_dataflow_export_descriptors(descriptors, "192.168.4.1", 28080)
         )
         self.assertEqual(self.window.active_data_source.kind, "none")
+
+    def test_live_reconnect_clears_previous_task_catalogue_preserves_workspace(self):
+        self.window._live_activation_requested=True
+        self.window.activate_live_dataflow_export_descriptors(_task_descriptors(),'10.88.2.100',28080)
+        ast=CurveExpressionParser('[MadgwickTask.output.yaw] * 2').parse()
+        self.window.create_derived_curve('my_yaw','[MadgwickTask.output.yaw] * 2',ast)
+        self.window.nf_ip_input.setText('10.88.2.105')
+        self.window.data_receiver.connect_nfv3=lambda *_:None
+        self.window.connect_nfv3()
+        self.assertNotIn('Task/5',self.window.dataflow_export_sections)
+        self.assertNotIn('MadgwickTask.output.yaw',self.window.available_raw_variables)
+        self.assertIn('my_yaw',self.window.curve_specs)
+        self.assertFalse(self.window.derived_health['my_yaw'].valid)
+        self.window.activate_live_dataflow_export_descriptors([{'var_name':'New.output.x','section':'New'}],'10.88.2.105',28080)
+        self.assertIn('New.output.x',self.window.curves)
+        self.assertNotIn('MadgwickTask.output.yaw',self.window.curves)
+
+    def test_connecting_does_not_clear_replay_before_new_schema_arrives(self):
+        self.window._load_imported_series('/missing/replay.csv',_series('A',[1.,2.]))
+        self.window.begin_live_schema_sync()
+        self.assertEqual(self.window.active_data_source.kind,'replay')
+        self.assertIn('A',self.window.curves)
 
     def test_connection_and_status_controls_use_separate_rows(self):
         connection_widgets = [

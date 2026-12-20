@@ -8,6 +8,7 @@ kiwisolver==1.4.7
 Markdown==3.7
 matplotlib==3.7.5
 numpy==1.24.4
+scipy==1.10.1
 packaging==25.0
 pandas==2.0.3
 pillow==10.4.0
@@ -21,6 +22,7 @@ pyserial==3.5
 python-dateutil==2.9.0.post0
 pytz==2025.2
 pyzmq==27.0.2
+vqf==2.1.2
 six==1.17.0
 tzdata==2025.2
 zipp==3.20.2
