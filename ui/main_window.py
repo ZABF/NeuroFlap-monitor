@@ -507,6 +507,11 @@ class PlotWindow(QWidget):
         nfv3_ctrl_layout.addWidget(self.nf_port_input)
         nfv3_ctrl_layout.addWidget(self.nf_connect_btn)
         nfv3_ctrl_layout.addWidget(self.nf_disconnect_btn)
+        self.buffer_viewer = None
+        self.buffer_btn = QPushButton("Buffers…")
+        self.buffer_btn.setToolTip("Preview buffers independently of scalar telemetry (TCP 8091)")
+        self.buffer_btn.clicked.connect(self.open_buffer_viewer)
+        nfv3_ctrl_layout.addWidget(self.buffer_btn)
         nfv3_ctrl_layout.addWidget(self.nf_status_label)
         nfv3_ctrl_layout.addStretch()
         self.reset_section_layout_btn = QPushButton("Reset layout")
@@ -4400,7 +4405,24 @@ class PlotWindow(QWidget):
         for section in self.dataflow_export_section_order:
             self._relayout_dataflow_export_section_items(section)
 
+    def open_buffer_viewer(self):
+        from ui.buffer_viewer import BufferViewer
+        host = self.nf_ip_input.text().strip()
+        if not host:
+            self.nf_ip_input.setFocus()
+            return
+        self.buffer_viewer = BufferViewer(host, self)
+        self.buffer_btn.setEnabled(False)
+        self.buffer_viewer.finished.connect(self._buffer_viewer_closed)
+        self.buffer_viewer.show()
+
+    def _buffer_viewer_closed(self):
+        self.buffer_viewer = None
+        self.buffer_btn.setEnabled(True)
+
     def closeEvent(self, event):
+        if self.buffer_viewer is not None:
+            self.buffer_viewer.close()
         self.snapshots.shutdown()
         sock = getattr(self.data_transporter, "udp_sock", None)
         if sock is not None:
