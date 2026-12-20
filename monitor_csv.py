@@ -95,6 +95,25 @@ class MonitorCsvDocument:
     clock_observations: tuple = field(default_factory=tuple)
 
 
+def can_replay_on_device_clock(series):
+    """Check that all samples share one device clock and one unmapped session."""
+    device_session = None
+    for data in series.values():
+        domain = data.get("clock_domain", "monitor")
+        sessions = data.get("sessions", ())
+        if not sessions or not data.get("raw_timestamps") or domain == "monitor":
+            return False
+        session = sessions[0]
+        if data.get("unmapped_sessions") != (session,) or any(
+            item != session for item in sessions
+        ):
+            return False
+        if device_session is not None and device_session != (domain, session):
+            return False
+        device_session = (domain, session)
+    return device_session is not None
+
+
 def _finite_number(value):
     try:
         number = float(value)
@@ -447,7 +466,11 @@ def _column_pairs(headers, version, descriptors):
         return pairs
 
     for index, header in enumerate(headers):
-        if header.endswith("_time_ms"):
+        if version == 0 and header.endswith("_time_us"):
+            name = header[:-8]
+            value_name = f"{name}_value"
+            unit = "us"
+        elif header.endswith("_time_ms"):
             name = header[:-8]
             value_name = f"{name}_value"
             unit = "ms"
@@ -508,7 +531,29 @@ def _resolve_clock_model(model_index, metadata, domain, session):
     return None
 
 
-def read_monitor_csv(path):
+def plottable_series(series):
+    """Plot-compatible view of a preserved import, retaining unmapped clocks.
+
+    The original document remains available to quality analysis; only malformed
+    original timestamps/values are excluded here, matching default CSV import.
+    """
+    output={}
+    for name,data in series.items():
+        values=data['values']
+        raw=data.get('raw_timestamps',())
+        times=raw if len(raw) else data['timestamps']
+        selected=[i for i,(t,v) in enumerate(zip(times,values)) if math.isfinite(t) and math.isfinite(v)]
+        if not selected:continue
+        item=dict(data)
+        for key in ['timestamps','raw_timestamps','sessions','values']:
+            if len(data.get(key,())):item[key]=[data[key][i] for i in selected]
+        if raw and data.get('sessions'):
+            item['unmapped_sessions']=tuple(sorted({data['sessions'][i] for i in selected if not math.isfinite(data['timestamps'][i])}))
+        output[name]=item
+    return output
+
+
+def read_monitor_csv(path, *, preserve_invalid=False):
     metadata = {}
     descriptors = {}
     version = 0
@@ -610,14 +655,19 @@ def read_monitor_csv(path):
                 timestamp = _finite_number(row[time_index])
                 value = _finite_number(row[value_index])
                 if timestamp is None or value is None:
-                    continue
+                    # Offline quality inspection must see malformed samples, while
+                    # ordinary plot/replay imports keep their existing behavior.
+                    if not preserve_invalid or not (row[time_index].strip() or row[value_index].strip()):
+                        continue
+                    timestamp = math.nan if timestamp is None else timestamp
+                    value = math.nan if value is None else value
                 session = (
                     _optional_int(row[session_index])
                     if session_index is not None and session_index < len(row)
                     else 1
                 ) or 1
                 if unit == "raw_us":
-                    raw_us = int(round(timestamp))
+                    raw_us = int(round(timestamp)) if math.isfinite(timestamp) else math.nan
                     domain = series[name].get("clock_domain", "monitor")
                     model = _resolve_clock_model(model_index, metadata, domain, session)
                     aligned_us = (
@@ -625,7 +675,7 @@ def read_monitor_csv(path):
                         if model is not None
                         else float(raw_us) if domain == "monitor" else math.nan
                     )
-                    if not math.isfinite(aligned_us):
+                    if not math.isfinite(aligned_us) and math.isfinite(raw_us):
                         series[name]["unmapped_sessions"].add(session)
                     timestamp_ms = aligned_us / 1000.0
                     series[name]["raw_timestamps"].append(raw_us / 1000.0)

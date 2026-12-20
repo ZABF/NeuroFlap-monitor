@@ -38,7 +38,10 @@ to declare the capture complete.
 When a device session has no usable matching model, the reader retains its raw
 timestamps, session IDs, and values, and marks its reconstructed timestamps as
 unavailable. Such samples are excluded from aligned curves and timeline bounds;
-the import UI reports their number. Re-export preserves those source samples.
+the import UI reports their number. A capture with no clock models or sync
+observations whose samples all share one device clock and session can be replayed
+on the device-relative timeline. Re-export preserves the original timestamps and
+session IDs.
 Readers must not treat device uptime as Unix time or silently borrow a model
 from another session. The `monitor` domain can use its native Unix timestamps
 without a device clock model.

@@ -188,6 +188,25 @@ class DataReceiverNFv3DecodeTest(unittest.TestCase):
         self.assertEqual(first_nonce, 0x11111111)
         self.assertEqual(self.receiver.nf_client_nonce, 0x22222222)
 
+    def test_foreign_udp_cannot_redirect_target_install_schema_or_ingest_data(self):
+        self._install_schema()
+        self.receiver.nf_want_connected=True
+        original=(self.receiver.udp_target_ip,self.receiver.udp_target_port)
+        pong=struct.pack(self.parser.CTRL_HEADER_FMT,self.parser.MAGIC,3,self.parser.TYPE_LINK_PONG)
+        for peer in [('10.88.2.99',19001),('127.0.0.1',28080)]:
+            with patch.object(self.parser,'parse_packet') as parse:
+                self.receiver._process_udp_packet(pong,1.,{'remote_addr':peer})
+                parse.assert_not_called()
+            self.assertEqual((self.receiver.udp_target_ip,self.receiver.udp_target_port),original)
+        self.assertEqual(self.model.records,[])
+        self.assertEqual(self.receiver.nf_schema_generation,1)
+
+    def test_matching_udp_endpoint_still_handles_pong(self):
+        self.receiver.nf_last_pong_ms=0
+        pong=struct.pack(self.parser.CTRL_HEADER_FMT,self.parser.MAGIC,3,self.parser.TYPE_LINK_PONG)
+        self.receiver._process_udp_packet(pong,1.,{'remote_addr':('127.0.0.1',19001)})
+        self.assertGreater(self.receiver.nf_last_pong_ms,0)
+
     def test_stale_session_accept_is_ignored_during_reconnect(self):
         self.receiver.nf_want_connected = True
         self.receiver.nf_connecting = True
@@ -813,7 +832,37 @@ class DataReceiverSessionLifecycleTest(unittest.TestCase):
             r.nf_client_nonce, 123, self.codec.FEATURE_CLOCK_SYNC,
             19002, 19003, 6000,
         )
-        r._process_udp_packet(packet, 1.0, {"remote_addr": self.peer})
+        # SessionAccept arrives on the selected base port, not the aux port
+        # advertised inside its payload.
+        r._process_udp_packet(packet, 1.0, {"remote_addr": ("127.0.0.1",19001)})
+
+    def test_legacy_ack_requires_a_sent_legacy_request(self):
+        r = self.receiver
+        r.nf_want_connected = True
+        r._start_connect_attempt_(1000)
+        for packet_type in ("connect_ack", "busy_ack"):
+            with self.subTest(packet_type=packet_type), patch.object(
+                self.parser, "parse_packet", return_value={"type": packet_type}
+            ):
+                r._process_udp_packet(b"", 1.0, {})
+                self.assertTrue(r.nf_connecting)
+                self.assertEqual(r.nf_protocol, 0)
+
+        r.nf_v4_fallback = True
+        with patch.object(r, "_send_udp_packet", return_value=False):
+            self.assertFalse(r._send_connect_request())
+        with patch.object(self.parser, "parse_packet", return_value={"type": "connect_ack"}):
+            r._process_udp_packet(b"", 1.0, {})
+            self.assertTrue(r.nf_connecting)
+            self.assertEqual(r.nf_protocol, 0)
+
+            self.assertTrue(r._send_connect_request())
+            r._process_udp_packet(b"", 1.0, {})
+        self.assertTrue(r.nf_connected)
+        self.assertEqual(r.nf_protocol, self.parser.VERSION)
+
+        r._start_connect_attempt_(2000)
+        self.assertFalse(r.nf_v3_connect_request_sent)
 
     def test_wall_clock_steps_cannot_expire_live_v4_session(self):
         self._connected_v4()

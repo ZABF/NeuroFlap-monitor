@@ -208,6 +208,7 @@ class DataReceiver:
         self.nf_tcp_port = 0
         self.nf_v4_open_attempts = 0
         self.nf_v4_fallback = False
+        self.nf_v3_connect_request_sent = False
         self.nf_connect_start_ms = 0.0
         self.nf_next_connect_req_ms = 0.0
         self.nf_last_connect_req_ms = 0.0
@@ -838,6 +839,7 @@ class DataReceiver:
         self.nf_session_id = 0
         self.nf_v4_open_attempts = 0
         self.nf_v4_fallback = False
+        self.nf_v3_connect_request_sent = False
         self.nf_v4_clock.stop_session()
         if self.running and not self._start_nfv3_diag_service_():
             self.nf_connecting = False
@@ -1158,6 +1160,8 @@ class DataReceiver:
             )
             return
         self._clear_nfv3_schema_()
+        if hasattr(self.main_window, 'begin_live_schema_sync'):
+            self.main_window.begin_live_schema_sync()
         self.nf_last_packet_seq = None
         self.nf_schema_retry_active = True
         self.nf_next_schema_retry_ms = 0.0
@@ -1560,6 +1564,7 @@ class DataReceiver:
             packet = self.nf_parser.build_connect_request()
         if self._send_udp_packet(packet):
             self.nf_last_connect_req_ms = time.monotonic() * 1000.0
+            self.nf_v3_connect_request_sent = self.nf_v4_fallback
             return True
         return False
 
@@ -2789,8 +2794,13 @@ class DataReceiver:
     def _process_udp_packet(self, data, unix_ts, meta):
         remote_addr = meta.get("remote_addr")
         if remote_addr:
-            self.udp_target_ip = remote_addr[0]
-            self.udp_target_port = remote_addr[1]
+            # The user-selected base endpoint owns schema and data. A stray or
+            # delayed packet must never redirect subsequent requests or install
+            # another device's task catalogue. Aux traffic has its own handler.
+            if self.udp_target_ip and str(remote_addr[0]) != str(self.udp_target_ip):
+                return
+            if self.udp_target_port and int(remote_addr[1]) != int(self.udp_target_port):
+                return
 
         wire_version = data[2] if len(data) >= 3 else 0
         if wire_version == self.nf_v4_codec.VERSION:
@@ -2864,7 +2874,11 @@ class DataReceiver:
             return
 
         if packet["type"] == "connect_ack":
-            if not self.nf_want_connected or not self.nf_connecting:
+            if not (
+                self.nf_want_connected
+                and self.nf_connecting
+                and self.nf_v3_connect_request_sent
+            ):
                 return
             self.nf_protocol = self.nf_parser.VERSION
             self.nf_session_id = 0
@@ -2888,7 +2902,11 @@ class DataReceiver:
             return
 
         if packet["type"] == "busy_ack":
-            if not self.nf_want_connected or not self.nf_connecting:
+            if not (
+                self.nf_want_connected
+                and self.nf_connecting
+                and self.nf_v3_connect_request_sent
+            ):
                 return
             self.nf_connecting = False
             self.nf_connected = False

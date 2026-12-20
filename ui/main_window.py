@@ -23,7 +23,12 @@ from ui.clock_offset_plot import ClockOffsetPlot
 from data_model import DataModel
 from data_receiver import DataReceiver
 from data_transporter_thread import DataTransporterThread
-from monitor_csv import read_monitor_csv, write_monitor_csv
+from monitor_csv import (
+    can_replay_on_device_clock,
+    plottable_series,
+    read_monitor_csv,
+    write_monitor_csv,
+)
 from network_clock import ClockEstimatorStrategy
 from timeline_controller import TimelineController, TimelineState
 from ui.timeline_bar import TimelineBar
@@ -50,6 +55,8 @@ from ui.curve_expression import (
     expression_validation_errors,
     resolve_clip_bounds,
 )
+from derived.curves import FUNCTIONS, requests_in
+from ui.derived_snapshots import DerivedSnapshots, add_offline_functions
 from ui.curve_state import ActiveDataSource, expression_refs, resolve_derived_health
 from ui.curve_data_engine import (
     UnwrappedSeries,
@@ -177,8 +184,12 @@ class PlotWindow(QWidget):
         self._unwrap_cache_generation = None
         self._curve_render_signatures = {}
         self._curve_expression_revision = 0
+        self.snapshots = DerivedSnapshots(self)
         self.active_data_source = ActiveDataSource.none()
         self.active_capture_metadata = {}
+        self._analysis_imported_series = None
+        self._analysis_imported_epoch = None
+        self._analysis_imported_device_time = False
         self.replay_unmapped_sample_count = 0
         self.available_raw_variables = set()
         self.derived_health = {}
@@ -560,8 +571,13 @@ class PlotWindow(QWidget):
         control_layout.addWidget(self.clear_btn)
         control_layout.addWidget(self.auto_scale_btn)
         control_layout.addStretch()
+        control_layout.addWidget(self.snapshots.button)
         control_layout.addWidget(self.open_flight_visualization_btn)
         control_layout.addWidget(self.open_capture_btn)
+        self.analysis_window = None
+        self.open_analysis_btn = QPushButton("Analysis…")
+        self.open_analysis_btn.clicked.connect(self.open_analysis)
+        control_layout.addWidget(self.open_analysis_btn)
 
         selected_plot_layout = QHBoxLayout()
         selected_plot_layout.setContentsMargins(0, 0, 0, 0)
@@ -751,6 +767,100 @@ class PlotWindow(QWidget):
         self._timeline_changed()
         self.update_nfv3_status()
 
+    def open_analysis(self):
+        from ui.analysis_window import AnalysisWindow
+        if self.analysis_window is None:
+            self.analysis_window = AnalysisWindow(self)
+            self.analysis_window.fits = self.snapshots.fits
+            self.analysis_window.follow_main_source(self._analysis_recording, self._analysis_source_state,self._analysis_comparison_curves)
+        self.analysis_window.show()
+        self.analysis_window.raise_()
+        self.analysis_window.activateWindow()
+        self.analysis_window.refresh_source()
+
+    def _analysis_source_state(self):
+        source = self.active_data_source
+        has_data=any(len(bucket.value) for bucket in self.data_model.vars.values())
+        if source.kind=='replay' and self._analysis_imported_epoch==self.data_model.epoch and self._analysis_imported_series:
+            has_data=has_data or any(len(d['values']) for d in self._analysis_imported_series.values())
+        kind=source.kind
+        label=('录制：'+os.path.basename(source.detail) if kind=='replay' else
+               '实时数据：'+source.detail if kind=='live' else '主界面当前数据')
+        return dict(key=(kind,source.detail,self.data_model.epoch),
+                    revision=(self.data_model.revision,self._curve_expression_revision),
+                    label=label,detail=source.detail,kind=kind,has_data=has_data)
+
+    def _analysis_recording(self, names=None):
+        """Copy the actual current buffer; never reopen another capture file."""
+        from monitor_recording import recording_from_series
+        source = self.active_data_source
+        series = {}
+        imported = self._analysis_imported_series if (
+            source.kind == "replay" and self._analysis_imported_epoch == self.data_model.epoch
+        ) else None
+        for name in (names if names is not None else list(self.data_model.vars)):
+            if imported and name in imported:
+                continue
+            raw, sessions, values, clock_source = self.data_model.get_raw_series(name)
+            if not values:
+                continue
+            aligned, _values, _sessions, _count = self.data_model.get_series_chunk(name)
+            descriptor = dict(self.dynamic_signal_descriptors.get(name, {}))
+            series[name] = dict(descriptor, timestamps=aligned, raw_timestamps=raw,
+                                sessions=sessions, values=values,
+                                clock_domain=clock_source,
+                                unmapped_sessions=tuple(sorted({sid for sid,t in zip(sessions,aligned)
+                                                               if not math.isfinite(t)})))
+        # Main CSV import keeps malformed rows for Analysis alongside the same
+        # filtered plot data. It is bound to the buffer epoch, so clearing or
+        # switching live cannot resurrect the old file, even if it still exists.
+        if imported:
+            for name, original in imported.items():
+                if names is not None and name not in names:
+                    continue
+                item=dict(original)
+                raw=original.get('raw_timestamps',())
+                if len(raw) and not self._analysis_imported_device_time:
+                    storage=self.data_model._series_storage(name)
+                    if storage is not None:
+                        bucket=storage[1]
+                        item['timestamps']=[self.data_model._map_timestamp(bucket,int(sid),t)
+                            if math.isfinite(t) and int(sid) not in bucket.unmapped_sessions else math.nan
+                            for sid,t in zip(original['sessions'],raw)]
+                        item['unmapped_sessions']=tuple(sorted(bucket.unmapped_sessions))
+                series[name]=item
+        if not series:
+            return None
+        metadata = dict(self.active_capture_metadata, snapshot_revision=self.data_model.revision,
+                        source_kind=source.kind,source_detail=source.detail,
+                        device_time_replay=source.kind == 'replay' and self._analysis_imported_device_time,
+                        snapshot_note="Snapshot of main-window original source channels; display transforms are not applied")
+        if source.kind=='live':
+            metadata['time_origin_unix_us']=int(round(self.reception_start_time*1000))
+        return recording_from_series(self._analysis_source_state()['label'],series,metadata)
+
+    def _analysis_comparison_curves(self,recording):
+        """Freeze displayed curves for overlays, separately from raw model inputs."""
+        from monitor_recording import Channel
+        origin=recording.metadata.get('analysis_time_origin_s',0.)
+        channels={}
+        for name in self.curves:
+            ts,values=self._curve_full_transformed_data(name)
+            if not len(ts):continue
+            original=recording.channels.get(name)
+            if original is not None and original.domain.startswith('native:'):continue
+            sessions=None
+            if not self._is_derived_curve(name):
+                _t,_v,sids,_count=self.data_model.get_series_chunk(name,align_history=self._history_alignment_enabled())
+                if len(sids)==len(ts):sessions=sids
+            desc=self.dynamic_signal_descriptors.get(name,{})
+            channels[name]=Channel(name,[t/1000-origin for t in ts],values,
+                sessions if sessions is not None else [],desc.get('unit',''),'aligned',
+                dict(source='main displayed curve snapshot',transform=dict(self._get_curve_transform(name)),
+                     expression=self.curve_specs.get(name,{}).get('expr'),
+                     session_policy='source sessions' if sessions is not None else 'expression timestamps; not used for network input'))
+        return channels
+
     def toggle_mocap(self):
         # HACK: multi rigid
         self.data_receiver.sdk_ip = self.mocap_ip_input.text().strip()  # 鑾峰彇鐢ㄦ埛杈撳叆 IP
@@ -836,6 +946,7 @@ class PlotWindow(QWidget):
             QMessageBox.warning(self, "Input Error", "Port must be an integer.")
             return
         self._live_activation_requested = True
+        self.begin_live_schema_sync()
         self.data_receiver.connect_nfv3(target_ip, target_port)
         self.update_nfv3_status()
 
@@ -843,6 +954,16 @@ class PlotWindow(QWidget):
         self._live_activation_requested = False
         self.data_receiver.disconnect_nfv3()
         self.update_nfv3_status()
+
+    def begin_live_schema_sync(self):
+        """A previous live catalogue is not evidence about the next device.
+
+        Keep replay visible until the requested live source actually activates;
+        derived expressions and display transforms remain reusable workspace.
+        """
+        if self.active_data_source.kind == 'live':
+            self.register_dataflow_export_descriptors([])
+            self._set_available_raw_variables(self._live_raw_variable_names([]))
 
     def _ensure_clock_settings_dialog(self):
         if self.clock_settings_dialog is not None:
@@ -1083,7 +1204,10 @@ class PlotWindow(QWidget):
         self.nf_local_ip_label.setText(f"{local_ip}")
 
         if state == "connected":
-            self.nf_status_label.setText("● Connected")
+            protocol = status.get("protocol_version")
+            self.nf_status_label.setText(
+                f"● Connected · NFv{protocol}" if protocol else "● Connected"
+            )
             set_semantic_state(self.nf_status_label, "success")
         elif state == "connecting":
             self.nf_status_label.setText("● Connecting")
@@ -1469,8 +1593,8 @@ class PlotWindow(QWidget):
             return
 
         try:
-            document = read_monitor_csv(path)
-            series = document.series
+            document = read_monitor_csv(path, preserve_invalid=True)
+            series = plottable_series(document.series)
         except Exception as exc:
             QMessageBox.critical(self, "Import failed", str(exc))
             return
@@ -1479,15 +1603,18 @@ class PlotWindow(QWidget):
             QMessageBox.warning(self, "Import failed", "No plottable variable series found in CSV.")
             return
 
-        self._load_imported_series(
+        relative_time = self._load_imported_series(
             path,
             series,
             document.metadata,
             document.clock_models,
             document.clock_observations,
+            analysis_series=document.series,
         )
         details = f"CSV imported:\n{path}\nvariables: {len(series)}"
-        if self.replay_unmapped_sample_count:
+        if relative_time:
+            details += "\nUsing device-relative time. Absolute clock alignment is unavailable."
+        elif self.replay_unmapped_sample_count:
             details += (
                 f"\n{self.replay_unmapped_sample_count} samples have no clock mapping."
                 "\nTheir raw data is retained; they are excluded from the aligned plot."
@@ -1495,9 +1622,14 @@ class PlotWindow(QWidget):
         QMessageBox.information(self, "Import successful", details)
 
     def _set_active_data_source(self, source):
+        changed=source!=self.active_data_source
         self.active_data_source = source
         self.active_source_label.setText(source.label)
         self.active_source_label.setToolTip(source.detail)
+        if changed and getattr(self,'analysis_window',None) is not None:
+            self.analysis_window.source_changed()
+        if source.kind!='replay':
+            self._analysis_imported_series=None;self._analysis_imported_epoch=None
 
     def _set_available_raw_variables(self, names):
         self.available_raw_variables = {str(name) for name in names if str(name)}
@@ -1555,6 +1687,7 @@ class PlotWindow(QWidget):
         metadata=None,
         clock_models=(),
         clock_observations=(),
+        analysis_series=None,
     ):
         if self.plot_state == PlotState.RUNNING:
             self.toggle_reception()
@@ -1569,6 +1702,15 @@ class PlotWindow(QWidget):
         self._hide_selected_hover_point()
         self._set_active_data_source(ActiveDataSource.replay(path))
         self.active_capture_metadata = dict(metadata or {})
+        use_raw_device_time = (
+            self.active_capture_metadata.get("version") == 4
+            and not clock_models
+            and not clock_observations
+            and can_replay_on_device_clock(series)
+        )
+        relative_time = use_raw_device_time or (
+            self.active_capture_metadata.get("timestamp_space") == "device_elapsed"
+        )
         self._set_available_raw_variables(series.keys())
 
         descriptors = []
@@ -1604,6 +1746,10 @@ class PlotWindow(QWidget):
             raw_timestamps = data.get("raw_timestamps", ())
             sessions = data.get("sessions", ())
             if raw_timestamps and sessions:
+                unmapped_sessions = data.get("unmapped_sessions", ())
+                if use_raw_device_time:
+                    timestamps = raw_timestamps
+                    unmapped_sessions = ()
                 domain = data.get("clock_domain", "monitor")
                 clock_source = (
                     self.data_receiver.NF_CLOCK_SOURCE
@@ -1618,9 +1764,9 @@ class PlotWindow(QWidget):
                     values=data["values"],
                     clock_src=clock_source,
                     reconstructed_timestamps=timestamps,
-                    unmapped_sessions=data.get("unmapped_sessions", ()),
+                    unmapped_sessions=unmapped_sessions,
                 )
-                unmapped = set(data.get("unmapped_sessions", ()))
+                unmapped = set(unmapped_sessions)
                 if unmapped:
                     self.replay_unmapped_sample_count += sum(
                         session in unmapped for session in sessions
@@ -1643,7 +1789,14 @@ class PlotWindow(QWidget):
                 clock_observations,
             )
 
-        if self.replay_unmapped_sample_count:
+        if relative_time:
+            self.active_source_label.setText(
+                f"{self.active_data_source.label} · Device-relative time"
+            )
+            self.active_source_label.setToolTip(
+                f"{path}\nShowing elapsed time on the device clock."
+            )
+        elif self.replay_unmapped_sample_count:
             self.active_source_label.setText(
                 f"{self.active_data_source.label} · "
                 f"{self.replay_unmapped_sample_count} samples unaligned"
@@ -1653,6 +1806,12 @@ class PlotWindow(QWidget):
                 "and excluded from the aligned plot."
             )
 
+        import copy
+        self._analysis_imported_series = copy.deepcopy(
+            analysis_series if analysis_series is not None else series
+        )
+        self._analysis_imported_epoch = self.data_model.epoch
+        self._analysis_imported_device_time = use_raw_device_time
         earliest_timestamp, latest_timestamp = self.data_model.get_time_bounds()
         if earliest_timestamp is not None and latest_timestamp is not None:
             self.reception_start_time = earliest_timestamp
@@ -1680,6 +1839,9 @@ class PlotWindow(QWidget):
         self._set_auto_checkboxes_silent(False, True)
         self.plot_widget.enableAutoRange(axis=1, enable=False)
         self.refresh_all_curves(visible_only=True)
+        if self.analysis_window is not None:
+            QTimer.singleShot(0, self.analysis_window._poll_source)
+        return relative_time
 
     def update_capture_plot(self):
         if self.waveform_capture_window:
@@ -1946,6 +2108,12 @@ class PlotWindow(QWidget):
         return self.curve_specs.get(var_name, {}).get("kind") == "expr"
 
     def _invalidate_curve_render_state(self, var_name=None):
+        if self.snapshots.epoch != self.data_model.epoch:
+            self.snapshots.new_source()
+            if self.analysis_window is not None:
+                self.analysis_window.fits = self.snapshots.fits
+            self._analysis_imported_series = None
+            self._analysis_imported_epoch = None
         generation = (self.data_model.epoch, self._curve_expression_revision)
         if generation != self._unwrap_cache_generation:
             self._unwrap_cache.clear()
@@ -1984,7 +2152,7 @@ class PlotWindow(QWidget):
         refs = sorted(expression_refs(spec.get("ast")))
         return (
             "expr",
-            self._curve_expression_revision,
+            self._curve_expression_revision, self.snapshots.revision,
             spec.get("expr", ""),
             transform,
             tuple(
@@ -2062,6 +2230,7 @@ class PlotWindow(QWidget):
         return nested
 
     def _refresh_derived_health(self):
+        self.snapshots.sync()
         self.derived_health = resolve_derived_health(
             self.curve_specs,
             self.available_raw_variables,
@@ -2496,6 +2665,8 @@ class PlotWindow(QWidget):
             args = node[2]
             if name == "soomth":
                 name = "smooth"
+            if name in FUNCTIONS:
+                return self._series_value(*self.snapshots.value(node, range_start, range_end))
             if name == "unwrap":
                 return self._eval_unwrap(node, eval_stack, range_start, range_end)
             if name == "d":
@@ -3069,6 +3240,8 @@ class PlotWindow(QWidget):
 
         variable_combo = QComboBox()
         variable_combo.addItems(list(self.signal_variables))
+        if self.selected_var_name:
+            variable_combo.setCurrentText(self.selected_var_name)
 
         def current_variable_ref():
             return self._format_curve_ref(variable_combo.currentText()) if variable_combo.currentText() else ""
@@ -3204,6 +3377,7 @@ class PlotWindow(QWidget):
 
         layout.addLayout(variable_layout)
         layout.addLayout(function_layout)
+        add_offline_functions(layout, expr_edit, variable_combo, selected_ref, self.available_raw_variables)
 
         validated = {}
 
@@ -3233,6 +3407,10 @@ class PlotWindow(QWidget):
                 reject_with_message("\n".join(errors), expr_edit)
                 return
 
+            for request in requests_in(ast):
+                if any(self._is_derived_curve(ref) for ref in request.names):
+                    reject_with_message("Offline functions require original sensor channels.", expr_edit)
+                    return
             refs = self._expr_refs(ast)
             missing = sorted(ref for ref in refs if ref not in self.curves)
             if missing:
@@ -3792,8 +3970,6 @@ class PlotWindow(QWidget):
 
         # IDLE:
         self.plot_state = PlotState.IDLE
-        self.data_receiver.clear_clock_capture()
-        self.data_model.clear()
         for group in self.task_variable_groups.values():
             group.reset_latency()
         self.toggle_reception_btn.setText("Start Receive")
@@ -4239,6 +4415,13 @@ class PlotWindow(QWidget):
         viewer.show()
 
     def closeEvent(self, event):
+        self.snapshots.shutdown()
+        sock = getattr(self.data_transporter, "udp_sock", None)
+        if sock is not None:
+            sock.close()
+        if self.analysis_window:
+            self.analysis_window.shutdown()
+            self.analysis_window.hide()
         if self.flight_visualization_window:
             self.flight_visualization_window.close()
         try:

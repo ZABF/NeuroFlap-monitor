@@ -243,6 +243,13 @@ class MonitorCsvTest(unittest.TestCase):
         self.assertEqual(document.series["pitch"]["timestamps"], [10.0])
         self.assertEqual(document.series["roll"]["values"], [-2.0])
 
+    def test_untagged_microsecond_recording(self):
+        with open(self.path, "w", encoding="utf-8") as fp:
+            fp.write("pitch_time_us,pitch_value\n1250,2.5\n")
+        series = read_monitor_csv(self.path, preserve_invalid=True).series
+        self.assertEqual(series["pitch"]["timestamps"], [1.25])
+        self.assertEqual(series["pitch"]["unit"], "")
+
     def test_v3_reader_skips_comma_padded_empty_separator_row(self):
         with open(self.path, "w", newline="", encoding="utf-8") as fp:
             writer = csv.writer(fp)
