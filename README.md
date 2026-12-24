@@ -50,6 +50,12 @@ Notes:
 - Plot `Start/Pause/Clear` is decoupled from the firmware connection lifecycle.
 - Firmware is single-session: if occupied, monitor shows busy owner IP/port.
 
+## Camera and buffer viewer
+
+Open **NeuroFlap → Buffers…** and start a preview. Rotate or flip the view, then
+use **Record…** to save an MP4 with the selected source axes. **Save frame…**
+keeps the received bytes unchanged. See [Buffer preview and recording](docs/NFB1.md).
+
 ## Continuous Angle Curves
 
 Use **Derived...** to create `unwrap([MadgwickTask.output.yaw])`, or select an angle
