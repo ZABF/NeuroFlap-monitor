@@ -5,6 +5,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -63,7 +64,7 @@ _data_transporter_mod = types.ModuleType("data_transporter")
 _data_transporter_mod.DataTransporter = _DummyDataTransporter
 sys.modules.setdefault("data_transporter", _data_transporter_mod)
 
-from PyQt5.QtCore import QPoint
+from PyQt5.QtCore import QPoint, QSettings
 from PyQt5.QtWidgets import QApplication, QLabel, QAbstractSpinBox, QScrollArea
 
 from data_receiver import DataReceiver
@@ -722,14 +723,23 @@ class PlotSourceSwitchTest(unittest.TestCase):
 
         self.assertEqual(self.window._curve_source_data("a"), ([3000.0], [1.0]))
 
+    def open_test_visualization(self):
+        # Opening this window immediately persists its automatic signal bindings.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        settings = QSettings(os.path.join(directory.name, "flight.ini"), QSettings.IniFormat)
+        with patch("ui.flight_visualization_window.QSettings", return_value=settings):
+            self.window.open_flight_visualization()
+        visualization = self.window.flight_visualization_window
+        visualization.timer.stop()
+        return visualization
+
     def test_main_and_flight_windows_share_playhead(self):
         self.window._load_imported_series(
             "/tmp/replay.csv",
             _series("MadgwickTask.output.roll", [1.0, 2.0, 3.0]),
         )
-        self.window.open_flight_visualization()
-        visualization = self.window.flight_visualization_window
-        visualization.timer.stop()
+        visualization = self.open_test_visualization()
 
         self.window.timeline.seek(1010.0)
 
@@ -1107,9 +1117,7 @@ class PlotSourceSwitchTest(unittest.TestCase):
 
     def test_flight_visualization_uses_current_signal_registry(self):
         self.window.available_raw_variables.add("FlightTask.output.pos_x")
-        self.window.open_flight_visualization()
-        visualization = self.window.flight_visualization_window
-        visualization.timer.stop()
+        visualization = self.open_test_visualization()
         visualization.refresh_variables(force=True)
 
         self.assertIs(visualization.data_model, self.window.data_model)
@@ -1156,9 +1164,7 @@ class PlotSourceSwitchTest(unittest.TestCase):
             document = read_monitor_csv(path)
             self.window._load_imported_series(path, document.series, document.metadata)
 
-        self.window.open_flight_visualization()
-        visualization = self.window.flight_visualization_window
-        visualization.timer.stop()
+        visualization = self.open_test_visualization()
         for axis, name in zip("xyz", names):
             selector = visualization.binding_combos[f"position_{axis}"]
             selector.category_combo.setCurrentIndex(
